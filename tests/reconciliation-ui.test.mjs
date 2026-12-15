@@ -1356,6 +1356,8 @@ test("上游列表：默认 1:1 只显示余额，手机和电脑不重复提示
     throw new Error("unexpected API: " + path);
   }, { width: 390, height: 844 }, false, (route) => fulfill(route, { accounts: [], unverifiedResources: [], channels: [], actions: [], generatedAt: new Date(now).toISOString() }), "/stations");
   const card = (name) => mobile.locator(".jy-stations-m li", { hasText: name }).first();
+  await mobile.getByRole("region", { name: "美元兑人民币" }).getByText("中国银行现汇卖出价").waitFor();
+  await card("Unset 上游").getByText("币种未设置").waitFor();
   await card("Unset 上游").getByText(formatMoney(12.3), { exact: true }).waitFor();
   assert.equal(await mobile.locator('.jy-stations-m').getByText(/没设置汇率/).count(), 0);
   await card("Set 上游").getByText("$12.30", { exact: true }).waitFor();
@@ -1364,6 +1366,7 @@ test("上游列表：默认 1:1 只显示余额，手机和电脑不重复提示
   await table.getByText("$12.30", { exact: true }).waitFor();
   assert.equal(await table.getByText(/没设置汇率/).count(), 0);
   await table.getByText("约 ¥88.56", { exact: true }).waitFor();
+  assert.equal(await table.getByText("币种未设置").count(), 2);
 });
 
 test("删除上游要输入这个上游的名字：不一致时按钮不能点、回车也不删，一致后才发出删除", async (t) => {

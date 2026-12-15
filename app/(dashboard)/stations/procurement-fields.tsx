@@ -1,7 +1,7 @@
 "use client";
 
-import { Button, InputNumber, Select } from "antd";
-import type { DailyRate } from "../../../lib/client";
+import { Button, InputNumber, Radio, Select } from "antd";
+import type { DailyRate, PublicResource } from "../../../lib/client";
 import { purchaseQuote, rechargeTotals } from "../../../lib/procurement";
 import { dayKeyInTz } from "../../../lib/business-time";
 import { formatMoney } from "../../../lib/format";
@@ -10,6 +10,20 @@ import { More } from "../../components/more";
 type Currency = "USD" | "CNY";
 type Recharge = { day: string; currency: Currency; paid: number | null; credited: number | null; actualCny: number | null; feeCny: number | null };
 type Purchase = { currency: Currency; ratio: number | null; mode: "daily" | "fixed" | "weighted"; fixedRate: number | null; recharges: Recharge[] };
+
+export function ProcurementTags({ station }: {
+  station: { isOwn?: boolean; type: string; quote?: PublicResource["quote"] };
+}) {
+  if (station.isOwn || station.type === "fixed") return null;
+  const { quote } = station;
+  const usd = quote?.currency === "USD";
+  return <div className="jy-station-tags">
+    {quote ? <>
+      <em className={`jy-tag jy-stations-flag ${usd ? "jy-tag--info" : "jy-tag--type"}`}>{usd ? "美元站" : "人民币站"}</em>
+      <em className="jy-tag jy-tag--muted jy-stations-flag">{quote.mode === "weighted" ? "充值均价" : quote.mode === "daily" ? "自动汇率" : usd ? "固定汇率" : "充值比例"}</em>
+    </> : <em className="jy-tag jy-tag--muted jy-stations-flag">币种未设置</em>}
+  </div>;
+}
 
 export function ProcurementFields({ value, onChange, latest, tz, ratios }: {
   value?: Purchase | null; onChange?: (value: Purchase) => void; latest?: DailyRate | null; tz: string; ratios: number[];
@@ -25,11 +39,13 @@ export function ProcurementFields({ value, onChange, latest, tz, ratios }: {
   const totals = quote?.totals ?? rechargeTotals(recharges, today, value?.currency);
   const price = value?.mode === "weighted" && !complete ? null : quote?.cnyPerUnit;
   return <div className="jy-procurement">
-    <label>结算币种
-      <Select aria-label="结算币种" value={value?.currency} placeholder="沿用原采购系数" onChange={(currency: Currency) => {
+    <div className="jy-station-currency">
+      <span>结算币种</span>
+      <Radio.Group aria-label="结算币种" optionType="button" buttonStyle="solid" value={value?.currency} onChange={({ target: { value: currency } }) => {
         onChange?.({ currency, ratio: value?.ratio ?? 1, mode: currency === "USD" ? "daily" : "fixed", fixedRate: null, recharges: rows });
-      }} options={[{ value: "CNY", label: "人民币" }, { value: "USD", label: "美元" }]} />
-    </label>
+      }} options={[{ value: "CNY", label: "人民币站" }, { value: "USD", label: "美元站" }]} />
+      {!value && <span className="jy-caption">币种未设置，沿用原采购系数。</span>}
+    </div>
     {value && <>
       <label>成本计算方式<Select aria-label="成本计算方式" value={value.mode} onChange={(mode) => update({ mode })}
         options={[...(usd ? [{ value: "daily", label: "每日自动汇率" }] : []), { value: "fixed", label: usd ? "手动固定汇率" : "人民币结算" }, { value: "weighted", label: "按充值均价" }]} /></label>
@@ -41,7 +57,7 @@ export function ProcurementFields({ value, onChange, latest, tz, ratios }: {
         <InputNumber min={0} aria-label="固定汇率" value={value.fixedRate} onChange={(fixedRate) => update({ fixedRate })} />
       </label>}
       <div className="jy-procurement-preview" role="status">
-        {value.mode === "daily" && <p>{latest ? `1 美元 = ${latest.rate.toFixed(4)} 元 · ${latest.day}` : "等待美元汇率"} <a href="/settings#exchange-rates" target="_blank" rel="noreferrer">汇率管理</a></p>}
+        {value.mode === "daily" && <p>{latest ? `结算汇率 1 美元 = ${latest.rate.toFixed(4)} 元 · ${latest.day}` : "等待美元汇率"} <a href="/settings#exchange-rates" target="_blank" rel="noreferrer">汇率管理</a></p>}
         <strong>每单位额度成本　{price != null && price > 0 ? `¥${Number(price.toFixed(6))}` : "待确认"}</strong>
         {price != null && price > 0 && ratios.map((ratio) => <p key={ratio}>分组倍率 ×{ratio}　参考成本 ¥{(ratio * price).toFixed(4)}</p>)}
         <p className="jy-caption">分组倍率只用于参考成本。账单实扣按单位成本换算一次。</p>

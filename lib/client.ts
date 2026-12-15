@@ -41,7 +41,7 @@ export type PublicResource = {
   id: string | null; name: string; type: ConnectionInput["type"]; baseUrl: string; monitorEnabled: boolean;
   archivedAt: string | null; authVersion: number; resourceVersion: string | null; identity: AccountIdentity | null;
   verification: "verified" | "unverified"; purposes: { monitor: boolean; billingRuleIds: string[] };
-  balance: any; quote?: { currency: "USD" | "CNY" }; lowBalanceUsd: number | null; cnyPerUsd: number | null; includeInProfit: boolean; noRenewal: boolean;
+  balance: any; quote?: { currency: "USD" | "CNY"; mode: "daily" | "fixed" | "weighted" }; lowBalanceUsd: number | null; cnyPerUsd: number | null; includeInProfit: boolean; noRenewal: boolean;
   hasAccessToken: boolean; hasApiKey: boolean; hasPassword: boolean;
 };
 export type SafeToken = { id: number; name: string; status: number; group?: string; crossGroupRetry?: boolean; maskedKey?: string; currentRatio?: number | null };
@@ -275,4 +275,9 @@ export type AccountAuthorizationResult = { requestId: string; accountKey: string
 // GET /api/stations：上游列表。generatedAt 是服务端此刻，上游列表拿它判断「数据旧了」（design/ui-design-spec.md §5.2）
 export type DailyRate = { day: string; rate: number };
 export type ExchangeStatus = { history: DailyRate[]; source: string; lastChecked: number | null; nextCheck: number | null; error: string | null };
-export type StationListResponse = { exchangeRate?: DailyRate | null; stations: any[]; settings: Record<string, any>; asOf?: number | null; tz?: string; generatedAt?: string; ownStationConflict?: { code: "OWN_STATION_ALREADY_EXISTS"; stationIds: string[] }; merge?: { mergeable: number; blocked: number; accounts: number; upstreams: number; records?: number } | null };
+export type StationRates = {
+  exchangeRate?: DailyRate | null;
+  exchangeError?: string | null;
+  spot?: { source: string; quote: { rate: number; publishedAt: string } | null; failed: boolean };
+};
+export type StationListResponse = StationRates & { stations: any[]; settings: Record<string, any>; asOf?: number | null; tz?: string; generatedAt?: string; ownStationConflict?: { code: "OWN_STATION_ALREADY_EXISTS"; stationIds: string[] }; merge?: { mergeable: number; blocked: number; accounts: number; upstreams: number; records?: number } | null };

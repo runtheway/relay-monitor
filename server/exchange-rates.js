@@ -5,6 +5,23 @@ const { parse } = createRequire(import.meta.url)("next/dist/compiled/node-html-p
 const zone = "Asia/Shanghai";
 const source = "https://www.safe.gov.cn/AppStructured/hlw/RMBQuery.do";
 
+const spotSource = "https://www.bankofchina.com/sourcedb/whpj/";
+
+export function readSpotRate(html) {
+  const table = parse(html).querySelector("#priceTable");
+  const headers = table?.querySelectorAll("th").map(cell => cell.text.trim()) ?? [];
+  const currency = headers.indexOf("货币名称");
+  for (const row of table?.querySelectorAll("tr") ?? []) {
+    const cells = row.querySelectorAll("td");
+    if (cells[currency]?.text.trim() !== "美元") continue;
+    const price = Number(cells[headers.indexOf("现汇卖出价")]?.text.trim());
+    const publishedAt = cells[headers.indexOf("发布日期")]?.text.trim();
+    if (Number.isFinite(price) && price > 0 && publishedAt)
+      return { rate: Number((price / 100).toFixed(4)), publishedAt };
+  }
+  throw new Error("没有读到中国银行美元现汇卖出价");
+}
+
 export function readExchangeTable(html, endDay) {
   const table = parse(html).querySelector("table.list");
   const headers = table?.querySelectorAll("th").map((cell) => cell.text.trim()) ?? [];
@@ -69,5 +86,22 @@ export async function startExchangeRates(rt) {
     pending ??= update().finally(() => { pending = null; });
     return pending;
   };
-  rt.exchange = { status, refresh, ready: refresh(), stop: () => clearTimeout(timer) };
+  let spot = { source: spotSource, quote: null, failed: false };
+  const updateSpot = async () => {
+    try {
+      const response = await fetch(spotSource, { cache: "no-store", signal: AbortSignal.timeout(15000) });
+      if (!response.ok) throw new Error(`中国银行返回 ${response.status}`);
+      spot = { source: spotSource, quote: readSpotRate(await response.text()), failed: false };
+    } catch (cause) {
+      if (!spot.failed) console.warn("美元现汇卖出价读取失败", cause.message);
+      spot.failed = true;
+    }
+  };
+  void updateSpot();
+  const spotTimer = setInterval(updateSpot, 60000);
+  spotTimer.unref();
+  rt.exchange = {
+    status, refresh, ready: refresh(), get spot() { return spot; },
+    stop() { clearTimeout(timer); clearInterval(spotTimer); },
+  };
 }

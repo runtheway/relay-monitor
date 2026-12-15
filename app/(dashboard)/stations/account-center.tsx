@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Alert, App, Button, Collapse, Drawer, Input, Modal, Select, Space, Typography } from "antd";
 import { api, readWorkflowDestination } from "../../../lib/client";
+import { ProcurementTags } from "./procurement-fields";
 import { costBasisOf } from "../../../lib/profit.js";
 import type { AccountReadModel, AccountRecord, AccountKeyScope, AccountAssociation, UnmatchedAssociation, CoverageDeclaration, PublicResource, WorkflowDestination, UpstreamKeyRead, ResourceIdentityConfirmation } from "../../../lib/client";
 import { STATION_TABS } from "../../../lib/brand.js";
@@ -434,6 +435,7 @@ export function useAccountCenter({
       <div key={resource.id} data-resource-id={resource.id} className="jy-accounts-resource">
         <div className="jy-accounts-line">
           <b>{resource.name}</b>
+          <ProcurementTags station={resource} />
           {!resource.purposes.monitor ? <span className="jy-tag jy-tag--muted">{BINDING_COPY.monitorPaused}</span> : null}
           {resource.archivedAt ? <span className="jy-tag jy-tag--muted">{BINDING_COPY.archived}</span> : null}
           {resource.purposes.billingRuleIds.length ? <span className="jy-tag jy-tag--info">{BINDING_COPY.bindingCount(resource.purposes.billingRuleIds.length)}</span> : null}
@@ -665,8 +667,8 @@ export function useAccountCenter({
           <div className="jy-panel-body">
             {inspectTargets.length ? inspectTargets.map((station) => (
               <div key={station.id} className="jy-accounts-resource">
-                <div className="jy-accounts-line"><b>{station.name}</b></div>
-                <p className="jy-caption">{[station.monitorEnabled === false ? BINDING_COPY.monitorPaused : "", station.balance?.ok ? `余额 ${formatUsd(station.balance.remaining)}` : station.balance ? COPY.balanceUnread : COPY.notRead].filter(Boolean).join(" · ")}</p>
+                <div className="jy-accounts-line"><b>{station.name}</b><ProcurementTags station={station} /></div>
+                <p className="jy-caption">{[station.monitorEnabled === false ? BINDING_COPY.monitorPaused : "", station.balance?.ok ? `余额 ${(station.quote?.currency === "CNY" ? formatMoney : formatUsd)(station.balance.remaining)}` : station.balance ? COPY.balanceUnread : COPY.notRead].filter(Boolean).join(" · ")}</p>
                 <div className="jy-accounts-actions">
                   <Button size="small" disabled={!types.length} onClick={() => openEditor(station)}>{COPY.editUpstream}</Button>
                   {station.monitorEnabled !== false && !station.archivedAt ? <Button size="small" onClick={() => openTrend(station)}>{INSPECT.label}</Button> : null}

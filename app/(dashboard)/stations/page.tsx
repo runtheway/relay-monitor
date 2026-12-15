@@ -9,7 +9,8 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { App, Button, Dropdown, Grid, Input, Modal, Select, Tooltip } from "antd";
 import type { MenuProps } from "antd";
-import { api, readWorkflowDestination, type StationListResponse } from "../../../lib/client";
+import { api, readWorkflowDestination, type StationListResponse, type StationRates } from "../../../lib/client";
+import { ProcurementTags } from "./procurement-fields";
 import { keepOrder } from "../../../lib/keep-order.js";
 import { OWN_LOAD } from "../../../lib/own-load.js";
 import { orderUpstreams } from "../../../lib/upstream-order.js";
@@ -174,7 +175,7 @@ export default function StationsPage() {
   const { message } = App.useApp();
   const compact = Grid.useBreakpoint().md === false;
 
-  const [latestRate, setLatestRate] = useState<StationListResponse["exchangeRate"]>(null);
+  const [{ exchangeRate: latestRate, exchangeError, spot }, setRates] = useState<StationRates>({});
   const [stations, setStations] = useState<any[]>([]);
   // 服务端返回列表的时刻：判断「数据旧了」的参照（staleAt）
   const [listAt, setListAt] = useState<number | null>(null);
@@ -273,7 +274,7 @@ export default function StationsPage() {
     try {
       const r: StationListResponse = await api("/api/stations?includeUnmonitored=true&includeArchived=true");
       setStations(r.stations);
-      setLatestRate(r.exchangeRate);
+      setRates({ exchangeRate: r.exchangeRate, exchangeError: r.exchangeError, spot: r.spot });
       setListAt(Date.parse(r.generatedAt || "") || null);
       setTestedIds({});
       setSettings(r.settings);
@@ -733,6 +734,7 @@ export default function StationsPage() {
           {s.demo ? <em className="jy-tag jy-tag--type jy-stations-flag">{COPY.demo}</em> : null}
           {issueBang(v)}
         </div>
+        <ProcurementTags station={s} />
         {/* 下面一行写地址 · 账号名，放不下的省略、悬停看全；类型名在编辑页和「按类型筛选」里看 */}
         <span title={[s.baseUrl, account].filter(Boolean).join(" · ") || undefined}>
           {[v.fixed ? FIXED_TYPE : v.host || COPY.noAddress, account].filter(Boolean).join(" · ")}
@@ -1098,6 +1100,7 @@ export default function StationsPage() {
                   {label ? <StatusText level={level}>{label}</StatusText> : null}
                   {v.archived ? null : moreButton(v, true)}
                 </span>
+                <ProcurementTags station={v.s} />
                 <div className="m-sub">
                   {v.fixed ? (
                     <span className="m-metric"><small>{COPY.col.burn}</small><b>{v.fx ? formatMoney(v.fx.daily) : EMPTY}</b></span>
@@ -1155,6 +1158,20 @@ export default function StationsPage() {
           <Button size="small" loading={loadingMeta} onClick={() => { loadMeta().catch(() => {}); }}>{REFRESH}</Button>
         </div>
       ) : null}
+      <section className="jy-station-rates" aria-label="美元兑人民币">
+        <div>
+          <div>{spot?.failed ? "最近牌价" : "实时汇率"}　<strong>{spot?.quote ? `1 美元 = ${spot.quote.rate.toFixed(4)} 元` : spot?.failed ? "暂无报价" : "读取中"}</strong></div>
+          <div className="jy-caption"><a href={spot?.source} target="_blank" rel="noreferrer">中国银行现汇卖出价</a> · 每分钟检查</div>
+          {spot?.quote && <div className="jy-caption">北京时间 {spot.quote.publishedAt}</div>}
+          {spot?.failed && <div className="jy-caption">更新失败，1 分钟后重试</div>}
+        </div>
+        <div>
+          <div>结算汇率　<strong>{latestRate ? `1 美元 = ${latestRate.rate.toFixed(4)} 元` : "等待美元汇率"}</strong></div>
+          <div className="jy-caption">外汇局公布的中间价{latestRate && ` · ${latestRate.day}`}</div>
+          <div className="jy-caption">{exchangeError || "美元站选择自动汇率时使用"}</div>
+        </div>
+        <Link href="/settings#exchange-rates">汇率管理</Link>
+      </section>
       {accounts.top}
 
       <div>

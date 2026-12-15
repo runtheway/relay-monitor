@@ -251,7 +251,12 @@ table.jy-data.jy-stations-table td { padding-block: 14px; line-height: 22px; fon
 .jy-key-off small { font-size: 12px; line-height: 18px; white-space: normal; }
 .jy-key-none { padding: 8px 12px; font-size: 12px; color: var(--jy-ink-3); border-bottom: 1px solid var(--jy-rule-soft, #e5e5e5); }
 
-.jy-procurement, .jy-procurement label { display: grid; gap: 6px; min-width: 0; }
+.jy-station-rates { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 36px; padding: 14px 18px; background: var(--jy-sheet); border: 1px solid var(--jy-rule); border-radius: var(--jy-r2); font-variant-numeric: tabular-nums; }
+.jy-station-rates > div { display: grid; gap: 3px; }
+.jy-station-rates > a { margin-left: auto; }
+.jy-station-tags { display: flex; flex-wrap: wrap; gap: 4px; grid-column: 1 / -1; }
+.jy-procurement, .jy-procurement > label, .jy-recharge label, .jy-station-currency { display: grid; align-content: start; gap: 6px; min-width: 0; }
+.jy-station-currency .ant-radio-button-wrapper { padding-inline: 10px; }
 .jy-procurement { gap: 14px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .jy-procurement > :nth-child(n+3) { grid-column: 1 / -1; }
 .jy-procurement .ant-input-number, .jy-procurement .ant-select { width: 100%; }

@@ -23,7 +23,7 @@ export default function BrandMark({
       aria-label={showWordmark ? undefined : label}
       role={showWordmark ? undefined : "img"}
     >
-      <svg
+      {BRAND.custom ? <img className="brand-mark" src="/icons/brand.png" width={size} height={size} alt="" /> : <svg
         className="brand-mark"
         width={size}
         height={size}
@@ -39,7 +39,7 @@ export default function BrandMark({
         <circle cx="5" cy="7" r="2" />
         <circle cx="5" cy="16" r="2" />
         <circle cx="5" cy="25" r="2" />
-      </svg>
+      </svg>}
       {showWordmark ? (
         <span className="brand-lockup__copy">
           <strong>{label}</strong>

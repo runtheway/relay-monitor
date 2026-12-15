@@ -14,10 +14,10 @@ export const metadata: Metadata = {
     template: `%s · ${BRAND.name}`,
   },
   description: `${BRAND.positioning}。${BRAND.loginTagline}`,
-  manifest: "/manifest.webmanifest",
+  manifest: BRAND.custom ? "/icons/manifest.webmanifest" : "/manifest.webmanifest",
   applicationName: BRAND.productName,
   icons: {
-    icon: [{ url: "/icons/juyuan-mark.svg", type: "image/svg+xml" }],
+    icon: BRAND.custom ? [{ url: "/icons/brand.png", type: "image/png" }] : [{ url: "/icons/juyuan-mark.svg", type: "image/svg+xml" }],
     apple: [{ url: "/icons/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
   },
 };
@@ -33,7 +33,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
   const saved = (await cookies()).get(THEME_COOKIE)?.value;
   const initialTheme = saved === "dark" || saved === "light" ? saved : null;
   return (
-    <html lang="zh-CN" data-theme={initialTheme ?? "light"} suppressHydrationWarning>
+    <html lang="zh-CN" data-brand={BRAND.custom ? BRAND.name : undefined} data-theme={initialTheme ?? "light"} suppressHydrationWarning>
       <head>
         <style dangerouslySetInnerHTML={{ __html: themeStyleText() }} />
         {!initialTheme && <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />}

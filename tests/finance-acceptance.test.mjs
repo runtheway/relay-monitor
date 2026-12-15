@@ -10,7 +10,7 @@ import { RECONCILIATION_CALCULATION_VERSION } from "../lib/reconciliation-contra
 import { stitchChannelRevenue } from "../lib/reconciliation-stitch.js";
 import { calculationFromAmounts } from "../lib/reconciliation-accounting.js";
 import { readProcurement, purchaseQuote } from "../lib/procurement.js";
-import { nextRateCheck, readExchangeTable } from "../server/exchange-rates.js";
+import { nextRateCheck, readExchangeTable, readSpotRate } from "../server/exchange-rates.js";
 import { computeProfit } from "../server/own-helpers.js";
 import { financialSummaryFixture } from "../server/test-support/financial-summary-fixture.js";
 
@@ -63,6 +63,16 @@ test("美元站与人民币站统一按实扣算成本，缺少当天以前的�
   assert.equal(purchaseQuote(purchases, "2026-11-26", rates).cnyPerUnit, null);
   assert.equal(purchaseQuote(purchases, "2026-11-27", rates).cnyPerUnit, 7);
   assert.equal(purchaseQuote(purchases, day, rates).cnyPerUnit, 6.6);
+});
+
+test("中行挂牌价取每百美元的现汇卖出价并保留公布时间", () => {
+  const table = `<table id="priceTable">
+    <tr><th>货币名称</th><th>现汇买入价</th><th>现钞买入价</th><th>现汇卖出价</th><th>现钞卖出价</th><th>中行折算价</th><th>发布日期</th><th>发布时间</th></tr>
+    <tr><td>美元</td><td>668.07</td><td>668.07</td><td>670.88</td><td>670.88</td><td>670.66</td><td class="pjrq">2026/12/15 09:50:01</td><td>09:50:01</td></tr>
+  </table>`;
+  assert.deepEqual(readSpotRate(table), { rate: 6.7088, publishedAt: "2026/12/15 09:50:01" });
+  assert.throws(() => readSpotRate(table.replace("现汇卖出价", "其他报价")));
+  assert.throws(() => readSpotRate(table.replace("670.88", "")));
 });
 
 test("按表头读取外汇局百美元报价，更新使用北京时间，失败后 15 分钟重试", () => {
