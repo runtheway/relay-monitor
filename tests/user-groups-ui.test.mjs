@@ -133,6 +133,7 @@ for (const [businessTz, firstHour] of [["Asia/Shanghai", "2026-11-23T16:00:00Z"]
   await page.locator('.jy-ug-spend').first().waitFor();
   const query = new URLSearchParams(calls.filter(call => call.path === "/api/users/groups").at(-1).query);
   assert.deepEqual([query.get("startMs"), query.get("endMs")], [String(start), String(end)]);
+  await trigger.locator(`time[datetime="${new Date(start).toISOString()}"]`).waitFor();
   assert.deepEqual(await trigger.locator("time").evaluateAll(nodes => nodes.map(node => Date.parse(node.dateTime))), [start, end]);
 });
 
