@@ -196,7 +196,7 @@ export default function UsagePage() {
       for (const m of s.models || []) {
         const acc = mmap.get(m.model) || { model: m.model, tokens: 0, cost: 0, requests: 0, inputTokens: 0, outputTokens: 0, hasIO: false };
         acc.tokens += m.tokens || 0;
-        acc.cost += (m.cost || 0) * rate;
+        acc.cost += m.costCny ?? (m.cost || 0) * rate;
         acc.requests += m.requests || 0;
         if (m.inputTokens != null) {
           acc.inputTokens += m.inputTokens || 0;
@@ -234,7 +234,7 @@ export default function UsagePage() {
         const k = bucketKey(p);
         const acc = bmap.get(k) || { key: k, label: bucketLabel(p), t: p.t ?? Infinity, tokens: 0, cost: 0, requests: 0 };
         acc.tokens += p.tokens || 0;
-        acc.cost += (p.cost || 0) * rate;
+        acc.cost += p.costCny ?? (p.cost || 0) * rate;
         acc.requests += p.requests || 0;
         acc.t = Math.min(acc.t, p.t ?? Infinity);
         bmap.set(k, acc);
@@ -262,11 +262,13 @@ export default function UsagePage() {
     const own = sts.length > 0 && sts.every((s: any) => s.isOwn);
     // 没设置汇率、按 1 比 1 算的上游个数（§7）：只数这段时间有花费的，花费是 0 的不影响合计
     const spent = (s: any) => (s.summary?.cost || 0) > 0 || (s.models || []).some((m: any) => m.cost > 0) || (s.trend || []).some((p: any) => p.cost > 0);
-    const unrated = okSts.filter((s: any) => spent(s) && rateSnapshotOf(s).source !== "configured");
+    const unrated = okSts.filter((s: any) => spent(s) && rateSnapshotOf(s).source === "default");
     const rateUnset = own ? 0 : unrated.length;
     const sellPriceUnset = own && unrated.length > 0;
 
-    return { sts, okSts, errSts, models, buckets, perStation, totTokens, totCost, totReqs, modelsByDate, own, rateUnset, sellPriceUnset };
+    const pending = okSts.filter((s: any) => s.purchasePending && spent(s)).map((s: any) => s.name);
+    return { sts, okSts, errSts, models, buckets, perStation, totTokens, totCost, totReqs, modelsByDate, own, rateUnset, sellPriceUnset,
+      pending, modelEstimate: okSts.some((s: any) => s.modelEstimate) };
   }, [current, station]);
 
   // 分模型图：超过 10 项时后段合并为「其他 N 个」（同 v1 drawUsageModels）
@@ -339,11 +341,12 @@ export default function UsagePage() {
   const kit = useMemo(() => chartKit(dark), [dark]);
 
   // 钱那一栏的名字：看上游时是上游成本，只看自营站点时是用户消费
+  const costText = (value: number) => agg?.pending.length ? EMPTY : formatUnitPrice(value);
   const costLabel = agg?.own ? COPY.ownCost : COPY.cost;
   // 悬停提示项：Token / 上游成本 / 请求数（同 v1 attachUsageTip 内容）
   const tipItems = [
     { field: "tokens", name: COPY.token, valueFormatter: (v: any) => formatInt(v) },
-    { field: "cost", name: costLabel, valueFormatter: (v: any) => formatUnitPrice(v) },
+    { field: "cost", name: costLabel, valueFormatter: (v: any) => costText(v) },
     { field: "requests", name: COPY.requests, valueFormatter: (v: any) => formatInt(v) },
   ];
 
@@ -425,7 +428,7 @@ export default function UsagePage() {
               {group === "total" ? (
                 <>
                   <td className="r jy-num">{formatInt(b.tokens)}</td>
-                  <td className="r jy-num">{formatUnitPrice(b.cost)}</td>
+                  <td className="r jy-num">{costText(b.cost)}</td>
                   <td className="r jy-num">{formatInt(b.requests)}</td>
                 </>
               ) : (
@@ -522,7 +525,8 @@ export default function UsagePage() {
           </div>
           <div>
             <dt>{costLabel}</dt>
-            <dd className="jy-kpi-figure">{figure(formatUnitPrice(agg.totCost))}</dd>
+            <dd className="jy-kpi-figure">{figure(costText(agg.totCost))}</dd>
+            {!!agg.pending.length && <dd className="jy-caption">{agg.pending.join("、")} 缺少所选日期的采购成本</dd>}
             {!allFailed && agg.rateUnset > 0 && <dd className="jy-caption">{COPY.rateUnset(agg.rateUnset)}</dd>}
             {!allFailed && agg.sellPriceUnset && <dd className="jy-caption">{SELL_PRICE_UNSET}</dd>}
           </div>
@@ -625,7 +629,7 @@ export default function UsagePage() {
 
             <Panel
               title={COPY.modelTitle}
-              caption={agg.modelsByDate ? COPY.modelCaptionByDate : COPY.modelCaption}
+              caption={[agg.modelsByDate ? COPY.modelCaptionByDate : COPY.modelCaption, agg.modelEstimate ? "上游只提供分时总额，模型成本按期间加权均价估算。" : ""].join(" ")}
             >
               {!modelChartItems.length ? (
                 <div className="jy-usage-empty">
@@ -679,7 +683,7 @@ export default function UsagePage() {
                           <td className="r jy-num">{m.hasIO ? formatInt(m.inputTokens) : EMPTY}</td>
                           <td className="r jy-num">{m.hasIO ? formatInt(m.outputTokens) : EMPTY}</td>
                           <td className="r jy-num">{formatInt(m.tokens)}</td>
-                          <td className="r jy-num">{formatUnitPrice(m.cost)}</td>
+                          <td className="r jy-num">{costText(m.cost)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -700,7 +704,7 @@ export default function UsagePage() {
                           </span>
                         ) : null}
                         <span>
-                          {costLabel} <b>{formatUnitPrice(m.cost)}</b>
+                          {costLabel} <b>{costText(m.cost)}</b>
                         </span>
                       </div>
                     </li>

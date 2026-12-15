@@ -1,6 +1,7 @@
 "use client";
 // 自营业务 → 定价管理：桌面端整页锁死一屏（外层 0 滚动条），支持「按渠道分组」与「按客户」双视角搜索与批量改价。
 import "../../styles/pages/pricing.css";
+import { visibleInterval } from "../../../lib/visible-interval";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { Alert, App, Button, Checkbox, Input, Popover, Select, Switch, Tooltip } from "antd";
@@ -22,6 +23,7 @@ import { PricingCustomerPane } from "./pricing-customer-pane";
 import {
   applyBatchDelta,
   applyFloorToDraft,
+  targetPrice,
   applyPublicFollow,
   buildDraftPlan,
   buildUserGroupViews,
@@ -89,6 +91,7 @@ export function PricingTab({
   const [draft, setDraft] = useState<GroupDraft | null>(null);
   const [selectedUserGroupName, setSelectedUserGroupName] = useState<string>(initialUserGroup || "");
   const [userDraft, setUserDraft] = useState<UserGroupDraft | null>(null);
+  const [marginText, setMarginText] = useState("20");
   const [floorPopoverOpen, setFloorPopoverOpen] = useState(false);
   const [batchPopoverOpen, setBatchPopoverOpen] = useState(false);
   const [batchDeltaText, setBatchDeltaText] = useState("");
@@ -155,6 +158,25 @@ export function PricingTab({
   useEffect(() => {
     void load(false);
   }, [load]);
+
+  useEffect(() => {
+    if (!data?.baseHash) return;
+    return visibleInterval(async () => {
+      const updated: GroupPricingData | null = await api("/api/group-pricing?costs=1").catch(() => null);
+      if (!updated) return;
+      const byName = new Map(updated.channelGroups.map(group => [group.name, group]));
+      setData(current => !current || current.baseHash !== updated.baseHash ? current : {
+        ...current, summary: updated.summary, channelGroups: current.channelGroups.map(group => {
+          const info = byName.get(group.name);
+          if (!info) return group;
+          const { cost, belowCostCount } = info;
+          return { ...group, cost, belowCostCount, overrides: group.overrides.map(row => ({
+            ...row, belowCost: cost.maxCny != null && row.priceCny + 1e-9 < cost.maxCny,
+          })) };
+        }),
+      });
+    }, 60000);
+  }, [data?.baseHash]);
 
   useEffect(() => {
     if (!registerRefresh) return;
@@ -505,6 +527,8 @@ export function PricingTab({
   const pubChangeCount = plan.publicChange ? 1 : 0;
   const ovChangeCount = plan.overrideChanges.length;
 
+  const referenceCost = selectedGroup?.cost.maxCny;
+  const target = referenceCost != null && marginText.trim() ? targetPrice(referenceCost, Number(marginText), sellRate) : null;
   const costPopoverContent = selectedGroup && selectedGroup.cost.sources.length > 0 ? (
     <div className="jy-gp-popover-cost">
       <table className="jy-gp-preview-table jy-gp-preview-table--compact jy-num">
@@ -528,6 +552,8 @@ export function PricingTab({
                 {src.kind === "usage"
                   ? `${formatRatioText(src.upstreamRatio)} × ${formatPriceCny(src.buyRate)}${src.observedAtMs ? ` · ${formatZonedTime(src.observedAtMs, data.tz)}` : ""}`
                   : src.reason || (src.kind === "fixed" ? "按固定成本分摊" : EMPTY)}
+                {src.quote && <div>{src.quote.currency === "USD" ? "美元" : "人民币"}结算 · {src.quote.mode === "weighted" ? "充值均价" :
+                  `充值比例 ${src.quote.ratio} · 汇率 ${src.quote.rate ?? "待更新"}${src.quote.rateDay ? " · " + src.quote.rateDay : ""}`}</div>}
               </td>
             </tr>
           ))}
@@ -866,6 +892,12 @@ export function PricingTab({
                           </button>
                         </Popover>
                       )}
+                      {referenceCost != null && referenceCost > 0 && <Popover trigger="click" placement="bottomLeft" title="目标毛利率" content={<div className="jy-gp-popover-form">
+                        <p className="jy-caption">按已知最高参考成本 {formatPriceCny(referenceCost)} 计算</p>
+                        <Input aria-label="目标毛利率" inputMode="decimal" value={marginText} suffix="%" onChange={(e) => setMarginText(e.target.value)} />
+                        {target ? <p className="jy-num" role="status">最低售价 {formatPriceCny(target.price)} · {data.own.sellRateConfigured ? `建议倍率 ${formatRatioText(target.ratio)}` : "设置自营售价后显示建议倍率"}</p> : <p>请输入 0 到 100 之间的毛利率，低于 100%。</p>}
+                        <p className="jy-caption">只计算建议值，客户价格保持不变。</p>
+                      </div>}><button type="button" className="jy-my-linkbtn jy-link jy-gp-inline-link">目标毛利率</button></Popover>}
                       {data.own.sellRateConfigured && (
                         <>
                           <span className="jy-gp-dot">·</span>

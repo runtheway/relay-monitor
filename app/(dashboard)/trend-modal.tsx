@@ -324,10 +324,13 @@ export default function TrendModal({
 
   const rate = rateSnapshotOf(station).cnyPerUsd;
   const pred = data?.prediction;
-  const burn = isSpending(pred) ? pred.burnPerDay * rate : 0;
+  const burn = rate != null && isSpending(pred) ? pred.burnPerDay * rate : 0;
   const points: [number, number][] = useMemo(
-    () => (data?.points || []).map((p: any) => [Number(p[0]), p[1] * rate] as [number, number]),
-    [data, rate],
+    () => (data?.points || []).flatMap(([time, amount]: [number, number]) => {
+      const unit = data.unitCosts ? data.unitCosts[dayKeyInTz(time, tz)] : rate;
+      return unit == null ? [] : [[Number(time), amount * unit]];
+    }),
+    [data, rate, tz],
   );
 
   // 估算段最多延伸一个查看范围的长度，避免把读到的那段压扁
@@ -359,11 +362,14 @@ export default function TrendModal({
   const daily = useMemo(() => {
     if (!spend || spend.state === "none") return null;
     const grid = dailyGrid(spend, tz, Date.now());
-    const items = grid.keys.map((key) => ({ key, cost: grid.byDay.has(key) ? grid.byDay.get(key)! * rate : null }));
+    const items = grid.keys.map((key) => {
+      const unit = data?.unitCosts ? data.unitCosts[key] : station?.quote && !data ? null : rate;
+      return { key, cost: grid.byDay.has(key) && unit != null ? grid.byDay.get(key)! * unit : null };
+    });
     // 加进来那天画一条竖虚线；30 天以前加进来的、或就在最左最右一根的不画（Bars 里头尾不画）
     const index = spend.since ? grid.keys.indexOf(spend.since) : -1;
     return { items, marker: index > 0 ? { index, text: (spend.sinceSource === "added" ? COPY.dailyAdded : COPY.dailyFirstRecord)(formatDayKey(spend.since, tz)) } : undefined };
-  }, [spend, tz, rate]);
+  }, [spend, tz, rate, data, station?.quote]);
   const rangeLabel = RANGES.find((r) => r.value === range)?.label;
 
   return (
@@ -393,7 +399,7 @@ export default function TrendModal({
             <div>
               <dt>{COPY.today}</dt>
               <dd className="fig">
-                {station.todayUsed != null ? formatMoney(station.todayUsed * rate, { approx: !!station.todayIsEstimate }) : EMPTY}
+                {rate != null && station.todayUsed != null ? formatMoney(station.todayUsed * rate, { approx: !!station.todayIsEstimate }) : EMPTY}
               </dd>
               {today.length ? <dd>{today.join("，")}</dd> : null}
             </div>

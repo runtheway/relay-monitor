@@ -4,7 +4,7 @@ import type { TrendDay, UsersRow } from "./users/users-format";
 export type OverviewPeriod = "today" | "yesterday";
 export type OverviewIncome = { amount: number | null; asOf: number | null; reason: string | null; channels: { channelId: number; amount: number }[] };
 export type OverviewPageData = {
-  unset?: boolean; preset: OverviewPeriod; day: string; today: string; now: number; tz: string;
+  belowCostGroups?: string[]; unset?: boolean; preset: OverviewPeriod; day: string; today: string; now: number; tz: string;
   own: { id: string; name: string; rate: number };
   financial: OverviewIncome; profit: ProfitPageResponse | null;
   users: { ready: boolean; balanceReady: boolean; usageAt: number | null; balanceAt: number | null; paused: boolean; fresh: boolean;

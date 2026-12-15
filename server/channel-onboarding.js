@@ -157,7 +157,7 @@ function connectionInput(input, { authorization = false } = {}) {
   for (const field of ONBOARDING_TYPES.find((item) => item.value === input.type).needs) {
     connection[field] = field === "password" ? String(input[field] || "") : String(input[field] || "").trim();
   }
-  for (const field of ["cnyPerUsd", "lowBalanceUsd", "noRenewal", "includeInProfit", "costAliases"]) {
+  for (const field of ["cnyPerUsd", "procurement", "lowBalanceUsd", "noRenewal", "includeInProfit", "costAliases"]) {
     if (field in input) connection[field] = input[field];
   }
   if (authorization) Object.assign(connection, { monitorEnabled: false, includeInProfit: false });
@@ -1122,7 +1122,7 @@ export function createChannelOnboardingModule(rt, dependencies = {}) {
       authVersion: station.authVersion || 1, resourceVersion: station.id ? stationBusinessVersion(station) : null,
       identity: identity || null, verification: identity ? "verified" : "unverified",
       purposes: { monitor: station.monitorEnabled !== false, billingRuleIds: allRules.filter((rule) => rule.enabled && !rule.archivedAt && rule.upstreamStationId === station.id).map((rule) => rule.id) },
-      balance: balance || null, lowBalanceUsd: station.lowBalanceUsd ?? null, cnyPerUsd: station.cnyPerUsd ?? null,
+      balance: balance || null, quote: station.quote, lowBalanceUsd: station.lowBalanceUsd ?? null, cnyPerUsd: station.cnyPerUsd ?? null,
       includeInProfit: station.includeInProfit !== false, noRenewal: !!station.noRenewal,
       hasAccessToken: !!station.accessToken, hasApiKey: !!station.apiKey, hasPassword: !!station.password };
   }

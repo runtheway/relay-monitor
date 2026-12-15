@@ -163,7 +163,7 @@ for (const width of [1440, 768, 390]) for (const dark of [false, true]) test(`�
   assert.ok(bars.at(-1).x - bars[0].x > 120, "柱形需横跨图表，不能在手机上挤在左侧");
   if (width === 1440) {
     const box = selector => page.locator(selector).first().boundingBox();
-    const [trend, row, customers, suppliers, heading, title, controls] = await Promise.all([box(".jy-ov-trend"), box(".jy-ov-customer-table tbody tr"), box(".jy-ov-customers"), box(".jy-ov-suppliers"), box(".jy-page-head"), box(".jy-page-title"), box(".jy-page-actions")]);
+    const [trend, row, customers, suppliers, heading, title, controls] = await Promise.all([box(".jy-ov-trend"), box(".jy-ov-customer-table tbody tr"), box(".jy-ov-customers"), box(".jy-ov-suppliers"), box(".jy-topbar"), box(".jy-topbar-title"), box(".jy-topbar-controls")]);
     assert.ok(Math.abs(trend.height - 330) <= 1, `图表需保持确认稿约330px，实际${trend.height}`);
     assert.ok(Math.abs(row.height - 62) <= 1, `客户行需保持62px，实际${row.height}`);
     assert.ok(Math.abs(customers.y - suppliers.y) < 1 && Math.abs(customers.height - suppliers.height) < 1, "客户与上游面板需同起点同高度");
@@ -201,7 +201,7 @@ test("侧栏保留一个主站控制台入口，常见桌面高度无需滚动�
       const nav = sidebar.querySelector('.jy-nav'), last = nav.lastElementChild.getBoundingClientRect(), rect = sidebar.getBoundingClientRect();
       return { width: rect.width, outside: sidebar.scrollHeight > sidebar.clientHeight + 1, inside: nav.scrollHeight > nav.clientHeight + 1, lastBottom: last.bottom, bottom: rect.bottom };
     });
-    assert.equal(layout.width, 240);
+    assert.equal(layout.width, 224);
     assert.equal(layout.outside, false, JSON.stringify(layout));
     assert.equal(layout.inside, false, JSON.stringify(layout));
     assert.ok(layout.lastBottom < layout.bottom, JSON.stringify(layout));
@@ -209,7 +209,7 @@ test("侧栏保留一个主站控制台入口，常见桌面高度无需滚动�
   await page.getByRole('button', { name: '收起导航', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('.jy-sider').getBoundingClientRect().width === 64);
   await page.getByRole('button', { name: '展开导航', exact: true }).click();
-  await page.waitForFunction(() => document.querySelector('.jy-sider').getBoundingClientRect().width === 240);
+  await page.waitForFunction(() => document.querySelector('.jy-sider').getBoundingClientRect().width === 224);
   await main.waitFor();
   await page.context().route('https://example.invalid/dashboard', route => route.fulfill({ contentType: 'text/html', body: '<title>Main console</title>' }));
   const popup = page.waitForEvent('popup');

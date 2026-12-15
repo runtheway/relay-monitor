@@ -1,6 +1,7 @@
 // 后台余额刷新循环：查询→写余额→记历史→告警评估→失败快速重试 + 定时轮询节拍。
 // 平移自 v1 server.js（refreshOne/doRefreshOne/scheduleErrorRetry/refreshAll/restartPolling），
 // 全局 store/history → rt.store/rt.history，模块级状态改挂 rt 字段（多实例/HMR 安全）。
+import { refreshPricingMonitor } from "./group-pricing.js";
 import { selectOwnStation } from "./stations.js";
 import { queryStation } from "../lib/providers.js";
 import { evaluateStation } from "../lib/alerts.js";
@@ -99,6 +100,10 @@ export async function refreshAll(rt, { background = false, now = Date.now(), sco
   // 用户余额共用站点刷新节拍；采集在后台进行，用户统计或回补不会拖住供应商余额。
   if (rt.pool && scope === "all") userOpsOf(rt).ops.runOnce().catch(() => {});
   const { station: own } = selectOwnStation(rt);
+  if (own && scope === "all" && rt.reconciliation?.cachedGroupPricingSources && now - (rt._pricingCheckedAt ?? 0) >= 5 * 60_000) {
+    rt._pricingCheckedAt = now;
+    refreshPricingMonitor(rt).catch(() => {});
+  }
   const polledAt = (rt._ownPolledAt ||= new Map());
   return Promise.all(rt.store.list({ includeArchived: false }).filter((s) => !s.isOwn || scope !== "upstreams" && s.id === own?.id).map((s) => {
     if (background && s.isOwn) {

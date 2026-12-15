@@ -1,6 +1,7 @@
 // 首页只读本地结果：客户消费与用户运营共用快照；财务收入、覆盖进度与利润仍来自账单。
 // 不因进入首页补历史、不请求主站；用户用量不替代财务账单。
 import { businessTimeZone, dayKeyInTz, dayStartInTz, shiftDayLabel } from "../lib/business-time.js";
+import { cachedPricing } from "./group-pricing.js";
 import { rateSnapshotOf } from "../lib/profit.js";
 import { consumeLogOffOverlap } from "../lib/consume-log.js";
 import { OWN_LOG_SLOT_MS, hasCurrentAdminClassification } from "../lib/own-log-bucket.js";
@@ -50,8 +51,9 @@ export async function overviewPage(rt, { preset = "today", now = Date.now() } = 
     preset === "yesterday" ? null : reconciliation.profitPage({ preset: "yesterday" }, { cacheOnly: true, passive: true, ownStationId: own.id, nowMs: now }),
     readOverviewIncome(localLog, own, window, quotaPerUnit),
     preset === "yesterday" ? null : readOverviewIncome(localLog, own, yesterdayWindow, quotaPerUnit),
+    cachedPricing(rt),
   ]);
-  const [users, profit, pastProfit, income, pastIncome] = reads.map((result) => result.status === "fulfilled" ? result.value : null);
+  const [users, profit, pastProfit, income, pastIncome, pricing] = reads.map((result) => result.status === "fulfilled" ? result.value : null);
   const historyProfit = preset === "yesterday" ? profit : pastProfit;
   const historyIncome = preset === "yesterday" ? income : pastIncome;
   const errors = {};
@@ -82,6 +84,7 @@ export async function overviewPage(rt, { preset = "today", now = Date.now() } = 
   const covered = missing != null ? historyIncome.amount - missing : null;
   return {
     preset, day, today, now, tz,
+    belowCostGroups: pricing?.channelGroups.filter(group => group.belowCostCount).map(group => group.name) ?? [],
     own: { id: own.id, name: own.name, rate: rateSnapshotOf(own).cnyPerUsd },
     financial: income || { amount: null, asOf: null, channels: [], reason: "主站消费账单暂时读不到" },
     profit,

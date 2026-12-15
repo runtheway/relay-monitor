@@ -47,7 +47,8 @@ async function ownErrorLogQuiet(rt) {
 }
 
 export const GET = withAuth(async (request, rt) => {
-  return json({ settings: rt.store.settings, channelHealthHasProbeToken: Boolean(rt.store.channelHealthProbeToken), history: await rt.history.getSummary(), tz: businessTimeZone(), secretsEncrypted: rt.store.secretsEncrypted, ownLog: await ownLogProgress(rt), errorLogQuiet: await ownErrorLogQuiet(rt) });
+  const fx = rt.exchange?.status();
+  return json({ ...(fx ? { exchange: { ...fx, history: fx.history.slice(0, 1) } } : {}), settings: rt.store.settings, channelHealthHasProbeToken: Boolean(rt.store.channelHealthProbeToken), history: await rt.history.getSummary(), tz: businessTimeZone(), secretsEncrypted: rt.store.secretsEncrypted, ownLog: await ownLogProgress(rt), errorLogQuiet: await ownErrorLogQuiet(rt) });
 });
 
 export const PUT = withAuth(async (request, rt) => {

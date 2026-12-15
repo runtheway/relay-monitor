@@ -41,7 +41,7 @@ export type PublicResource = {
   id: string | null; name: string; type: ConnectionInput["type"]; baseUrl: string; monitorEnabled: boolean;
   archivedAt: string | null; authVersion: number; resourceVersion: string | null; identity: AccountIdentity | null;
   verification: "verified" | "unverified"; purposes: { monitor: boolean; billingRuleIds: string[] };
-  balance: any; lowBalanceUsd: number | null; cnyPerUsd: number | null; includeInProfit: boolean; noRenewal: boolean;
+  balance: any; quote?: { currency: "USD" | "CNY" }; lowBalanceUsd: number | null; cnyPerUsd: number | null; includeInProfit: boolean; noRenewal: boolean;
   hasAccessToken: boolean; hasApiKey: boolean; hasPassword: boolean;
 };
 export type SafeToken = { id: number; name: string; status: number; group?: string; crossGroupRetry?: boolean; maskedKey?: string; currentRatio?: number | null };
@@ -111,7 +111,7 @@ export type ProfitKeyRow = {
   // 范围里有几天这把 Key 的收入份额没分（这天还没固定、只有一边固定）：数不进 incomeUsd，成本照进 costUsd
   pendingDays: number;
 };
-export type ProfitDetailKey = Omit<ProfitKeyRow, "state" | "firstDay" | "lastDay" | "days" | "pendingDays"> & { costRate?: number | null; incomeRate?: number | null };
+export type ProfitDetailKey = Omit<ProfitKeyRow, "state" | "firstDay" | "lastDay" | "days" | "pendingDays"> & { costRate?: number | null; incomeRate?: number | null; rawCny?: number | null };
 export type ProfitRow = {
   rowKey: string; ruleIds: string[]; channels: { channelId: number; name: string | null }[];
   upstream: { stationId: string; name: string | null; provider: string | null };
@@ -137,6 +137,7 @@ export type ProfitRow = {
   keys: ProfitKeyRow[];
 };
 export type ProfitPageResponse = {
+  pendingPurchases?: string[];
   range: { preset: string | null; startMs: number; endMs: number; timezone: string }; today: string;
   dayCounts: { fixed: number; reading: number; today: number };
   pageTotals: { incomeUsd: number | null; actualCostUsd: number | null; grossProfitUsd: number | null; grossMarginRate: number | null };
@@ -149,7 +150,7 @@ export type ProfitPageResponse = {
   legacyInclusionDays?: string[];
   historicalRatePreview?: { entries: number; days: string[]; costBefore: number; costAfter: number };
   accountingTotals?: { income: number | null; actual: number | null; gross: number | null; fixedCost: number | null; net: number | null };
-  financialSummary?: { incomeUnconfirmed?: { errorCode: string; error?: string }; incomeCny: number | null; upstreamCostCny: number | null; fixedCostCny: number | null; grossProfitCny: number | null; netProfitCny: number | null };
+  financialSummary?: { costs?: { stationId: string; name: string; mode: string; cny: number | null }[]; incomeUnconfirmed?: { errorCode: string; error?: string }; incomeCny: number | null; upstreamCostCny: number | null; fixedCostCny: number | null; grossProfitCny: number | null; netProfitCny: number | null };
   ownIncomeUnavailable: { code: string } | null; unlinkedChannelCount: number; notCountedDays?: { count: number }; unsupportedChannels?: { channelId: number; name: string; reason: string; upstreamNames: string[] }[];
   rateUnset: { id: string; name: string }[]; fixedOffProfitStations: { id: string; name: string }[];
   // 每天的实付成本合计（成本估算「每天的上游成本」用）：美元原值和按各行汇率折的人民币
@@ -157,17 +158,18 @@ export type ProfitPageResponse = {
 };
 export type ProfitDetailModel = { model: string; upstreamModel?: string | null; requests: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; pricesPerMillion?: { input: number | null; output: number | null; cacheRead: number | null; cacheWrite: number | null } | null; beforeRatioUsd: number | null; usd: number | null };
 export type ProfitDetailResponse = {
+  purchases?: { name: string; currency: "CNY" | "USD"; mode: string; debited: number | null; ratio: number | null; rate: number | null; rateDay: string | null; cnyPerUnit: number | null }[];
   day: string; settled: boolean;
   // 这天的汇率（已固定的是结账那天记下的，今天是现在的；这天几块用的不一样或没记是 null，页面退回按这一行现在的汇率）；income.cny / actual.cny 是按每块各自的汇率换好的人民币数
   rates?: { income: number | null; cost: number | null };
-  income: { usd: number | null; cny?: number | null; adminUsage: { usd: number | null; deducted: "all" | "some" | "none" }; byChannel: { channelId: number; usd: number | null }[] };
+  income: { usd: number | null; cny?: number | null; adminUsage: { usd: number | null; cny?: number | null; deducted: "all" | "some" | "none" }; byChannel: { channelId: number; usd: number | null; cny?: number | null }[] };
   // backfilledAt：这天固定时收费记录还没读完、后来补算的时刻；没补算是 null
-  expected: { usd: number | null; reason: string | null; keyChange?: { atMs: number | null; between: [number, number] | null } | null; backfilledAt?: string | null; groupName: string | null; groupRatio: number | null; segments: { startMs: number; endMs: number; ratio: number | null; group?: string | null; usd?: number | null; ruleId: string | null }[];
-    byModel: ProfitDetailModel[]; missingPriceModels: { model: string; inputTokens: number; outputTokens: number; requests: number }[]; byChannel: { channelId: number; usd: number | null }[]; tokens: number | null };
+  expected: { usd: number | null; cny?: number | null; reason: string | null; keyChange?: { atMs: number | null; between: [number, number] | null } | null; backfilledAt?: string | null; groupName: string | null; groupRatio: number | null; segments: { startMs: number; endMs: number; ratio: number | null; group?: string | null; usd?: number | null; ruleId: string | null }[];
+    byModel: ProfitDetailModel[]; missingPriceModels: { model: string; inputTokens: number; outputTokens: number; requests: number }[]; byChannel: { channelId: number; usd: number | null; cny?: number | null }[]; tokens: number | null };
   actual: { usd: number | null; cny?: number | null; main?: number | null; keyName: string | null };
   // 这天没算出来的原因（换 Key 冲突期、还在读取、需处理…），算出来的是 null：实付、毛利写「—」加这个原因，不写 0
   unavailable?: { code: string | null; title: string | null; detail: string | null } | null;
-  gap: { usd: number | null; rate: number | null; state: "over" | "under" | "within" | null } | null;
+  gap: { usd: number | null; cny?: number; rate: number | null; state: "over" | "under" | "within" | null } | null;
   grossProfitUsd: number | null; fixedAt: string | null; revisions: number | null;
   // 固定这天时自营站点的设置一直读不到（R2）
   settingUnreadable?: boolean;
@@ -271,4 +273,6 @@ export type AccountAuthorizationProbe = {
 export type AccountAuthorizationResult = { requestId: string; accountKey: string; complete: boolean; targets: { stationId: string; status: "updated" | "already_updated" | "failed" | "repreview_required"; savedAuthVersion: number | null; code?: string; exclusionCode?: string; reason?: string; remainingActions: string[] }[]; excluded: { stationId: string; code?: string; reason: string }[]; impact: AccountAuthorizationImpact; retryInput: AccountAuthorizationRecoveryIntent };
 
 // GET /api/stations：上游列表。generatedAt 是服务端此刻，上游列表拿它判断「数据旧了」（design/ui-design-spec.md §5.2）
-export type StationListResponse = { stations: any[]; settings: Record<string, any>; asOf?: number | null; tz?: string; generatedAt?: string; ownStationConflict?: { code: "OWN_STATION_ALREADY_EXISTS"; stationIds: string[] }; merge?: { mergeable: number; blocked: number; accounts: number; upstreams: number; records?: number } | null };
+export type DailyRate = { day: string; rate: number };
+export type ExchangeStatus = { history: DailyRate[]; source: string; lastChecked: number | null; nextCheck: number | null; error: string | null };
+export type StationListResponse = { exchangeRate?: DailyRate | null; stations: any[]; settings: Record<string, any>; asOf?: number | null; tz?: string; generatedAt?: string; ownStationConflict?: { code: "OWN_STATION_ALREADY_EXISTS"; stationIds: string[] }; merge?: { mergeable: number; blocked: number; accounts: number; upstreams: number; records?: number } | null };

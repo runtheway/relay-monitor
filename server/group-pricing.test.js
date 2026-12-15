@@ -396,7 +396,7 @@ test("改售价系数或账号会使预览失效，跨来源历史和回滚不�
 });
 
 test("成本只读当前对账缓存，区分按量、固定采购、未绑定和过期", async (t) => {
-  const fixture = groupPricingFixture(t);
+  const fixture = groupPricingFixture(t, { sellRate: 1 });
   const { rt } = fixture, original = await getGroupPricing(rt);
   const usage = { id: "usage", name: "按量", type: "sub2api", baseUrl: "https://upstream.example", cnyPerUsd: 2, accessToken: "up" };
   const fixed = { ...usage, id: "fixed", fixedPurchases: [{ amount: 10 }] };
@@ -417,6 +417,17 @@ test("成本只读当前对账缓存，区分按量、固定采购、未绑定�
   const { cost, belowCostCount } = view.channelGroups.find(group => group.name === "gold");
   assert.deepEqual([cost.minCny, cost.maxCny, cost.knownChannels, cost.fixedChannels, cost.missingChannels, belowCostCount], [1.5, 1.5, 1, 1, 1, 2]);
   assert.deepEqual(cost.sources.map(source => source.kind), ["usage", "fixed", "unknown"]);
+  usage.procurement = { currency: "USD", mode: "daily", ratio: 1, recharges: [] };
+  const prices = async () => (await getGroupPricing(rt, { costs: "1" })).channelGroups.find(group => group.name === "gold");
+  rt.store.setExchangeRates([]);
+  assert.equal((await prices()).cost.maxCny, null);
+  rt.store.setExchangeRates([{ day: "2026-01-01", rate: 7.2 }]);
+  const high = await prices();
+  assert.equal(high.cost.maxCny, 5.4);
+  assert.equal(high.belowCostCount, 3);
+  rt.store.setExchangeRates([{ day: "2026-01-02", rate: 1.5 }]);
+  assert.equal((await prices()).belowCostCount, 0);
+  assert.equal(fixture.base.gold, 1.6);
   entry.at -= 6 * 60000;
   const old = (await getGroupPricing(rt)).channelGroups.find(group => group.name === "gold").cost;
   assert.deepEqual([old.minCny, old.missingChannels], [null, 2]);

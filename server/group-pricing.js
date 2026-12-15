@@ -188,11 +188,13 @@ async function readPageInputs(rt, station, own, { refreshChannels = false, known
     knownChannels ?? ownChannelList(rt, station, { refresh: refreshChannels }).catch(() => { throw unavailable(); }),
     rt.reconciliation?.cachedGroupPricingSources?.(own, own.namespaceKey),
   ]);
-  return { users: users?.users ?? [], allChannels, channels: allChannels.filter(channel => channel.status === 1),
+  return { rt, users: users?.users ?? [], allChannels, channels: allChannels.filter(channel => channel.status === 1),
     sources: sources ?? new Map() };
 }
 
-function pricingPage(own, { options, asOf, baseHash, channelMeta, pendingRevision = null }, { allChannels, users, sources }) {
+function pricingPage(own, { options, asOf, baseHash, channelMeta, pendingRevision = null }, { rt, allChannels, users, sources }) {
+  if (rt) rt._pricingSnapshot = { own, authVersion: rt.store.get(own.id)?.authVersion, allChannels,
+    current: { options, asOf, baseHash, channelMeta, pendingRevision } };
   const { groupRatio, groupGroupRatio, userUsableGroups, specialUsableGroups, autoGroups, aliasKeysPresent } = options;
   const emptyCounts = { activeUsers: 0, totalUsers: 0, sampleUsers: [] };
   const counts = new Map(Object.keys(groupGroupRatio).map(name => [name, { ...emptyCounts, sampleUsers: [] }]));
@@ -281,7 +283,28 @@ async function deleteLocalChannelGroupMeta(store, own, channelMeta, name, actor,
   return revision;
 }
 
-export function getGroupPricing(rt) {
+export async function refreshPricingMonitor(rt) {
+  return withOwn(rt, false, async (station, own) => {
+    const current = await readCurrent(rt, station, own, false, { settlePending: false });
+    const allChannels = await ownChannelList(rt, station);
+    rt._pricingSnapshot = { own, authVersion: station.authVersion, current, allChannels };
+  });
+}
+
+export async function cachedPricing(rt) {
+  const cached = rt._pricingSnapshot;
+  if (!cached || Date.now() - cached.current.asOf > 10 * 60_000) return null;
+  const station = ownPricingStation(rt);
+  const { own, authVersion, current, allChannels } = cached;
+  if (station?.id !== own.id || station.authVersion !== authVersion || Number(station.cnyPerUsd) !== own.sellRate || !own.sellRateConfigured) return null;
+  const sources = await rt.reconciliation?.cachedGroupPricingSources?.(own, own.namespaceKey);
+  if (!sources) return null;
+  const { channelGroups, summary } = pricingPage(own, current, { allChannels, users: [], sources });
+  return { baseHash: current.baseHash, summary, channelGroups: channelGroups.map(({ name, cost, belowCostCount }) => ({ name, cost, belowCostCount })) };
+}
+
+export function getGroupPricing(rt, { costs } = {}) {
+  if (costs === "1") return cachedPricing(rt);
   return withOwn(rt, false, async (station, own) => {
     const current = await readCurrent(rt, station, own, false);
     const { options, channelMeta, authVersion, pendingRevision } = current;

@@ -16,7 +16,7 @@ import { orderUpstreams } from "../../../lib/upstream-order.js";
 import { actionsByStation, buildOverviewActions, burnText, etaWindowDays, stationDisplayName } from "../../../lib/overview-actions";
 import { basisText, EMPTY, formatAsOf, formatAsOfTime, formatCompact, formatMoney, LOADING_TEXT, NO_SPEND_TEXT, NO_UPSTREAM_TEXT, OWN_STATION_LABEL } from "../../../lib/format";
 import { DEFAULT_BUSINESS_TIME_ZONE } from "../../../lib/business-time";
-import { reportedBalanceOf, rateSnapshotOf } from "../../../lib/profit";
+import { rateSnapshotOf, reportedBalanceOf } from "../../../lib/profit";
 import { NAV_LABELS, STATION_TABS } from "../../../lib/brand";
 import { testReadText, workflowActionMeta } from "../../../lib/workflow-actions";
 import { failureText, refreshAllText, refreshOneText } from "../../../lib/error-copy";
@@ -174,6 +174,7 @@ export default function StationsPage() {
   const { message } = App.useApp();
   const compact = Grid.useBreakpoint().md === false;
 
+  const [latestRate, setLatestRate] = useState<StationListResponse["exchangeRate"]>(null);
   const [stations, setStations] = useState<any[]>([]);
   // 服务端返回列表的时刻：判断「数据旧了」的参照（staleAt）
   const [listAt, setListAt] = useState<number | null>(null);
@@ -272,6 +273,7 @@ export default function StationsPage() {
     try {
       const r: StationListResponse = await api("/api/stations?includeUnmonitored=true&includeArchived=true");
       setStations(r.stations);
+      setLatestRate(r.exchangeRate);
       setListAt(Date.parse(r.generatedAt || "") || null);
       setTestedIds({});
       setSettings(r.settings);
@@ -588,9 +590,9 @@ export default function StationsPage() {
   const sortDirection = sort.startsWith("-") ? "desc" : "asc";
   const sortValue = (v: StationView) => {
     if (sortKey === "days") return v.sortDays;
-    if (sortKey === "balance") return !v.fixed && v.s.balance?.ok ? Number(v.s.balance.remaining) * v.rate : null;
+    if (sortKey === "balance") return !v.fixed && v.rate != null && v.s.balance?.ok ? Number(v.s.balance.remaining) * v.rate : null;
     if (v.archived) return null;
-    return v.fixed ? v.fx?.daily ?? null : v.s.prediction?.burnPerDay != null ? v.s.prediction.burnPerDay * v.rate : null;
+    return v.fixed ? v.fx?.daily ?? null : v.rate != null && v.s.prediction?.burnPerDay != null ? v.s.prediction.burnPerDay * v.rate : null;
   };
   const orderedViews = (() => {
     if (sort) return [...matched].sort((a, b) => compareNumbers(sortValue(a), sortValue(b), sortDirection === "asc" ? 1 : -1) || String(a.s.name).localeCompare(String(b.s.name), "zh-CN"));
@@ -601,7 +603,7 @@ export default function StationsPage() {
       return {
         id: v.id, name: String(v.s.name ?? ""), bottom: !!v.s.isOwn || !!v.s.noRenewal, red: todosOf(v).some((a: any) => a.level === "crit"),
         empty: ok && !v.fixed && Number(b.remaining) <= 0, unreadable: !v.fixed && (!!v.issue || (!!b && !ok)),
-        remaining: ok ? Number(b.remaining) : null, burnPerDay: v.s.prediction?.burnPerDay, cny: ok ? Number(b.remaining) * v.rate : 0,
+        remaining: ok ? Number(b.remaining) : null, burnPerDay: v.s.prediction?.burnPerDay, cny: ok && v.rate != null ? Number(b.remaining) * v.rate : null,
         endAt: v.fixed && v.fx?.active && v.fx.nextEnd != null ? v.fx.nextEnd : null,
       };
     }), Date.now()).map((item) => byId.get(item.id)!);
@@ -808,7 +810,7 @@ export default function StationsPage() {
           <strong className="jy-stations-balance">{m.text}</strong>
         </span>
         {m.staleLabel && <span className="jy-sub-money" title={m.staleLabel}>{m.staleLabel}</span>}
-        {m.cny && <span className="jy-sub-money" title={m.note}>{m.cny}</span>}
+        {(m.cny || v.s.quote) && <span className="jy-sub-money" title={m.note}>{m.cny || m.note}</span>}
       </>
     );
   };
@@ -845,7 +847,7 @@ export default function StationsPage() {
     }
     const p = s.prediction;
     // Token 数放到悬停提示里，单元格只留金额，避免把表格撑出横向滚动
-    const today = b?.ok && s.todayUsed != null ? COPY.today(formatMoney(s.todayUsed * v.rate, { approx: !!s.todayIsEstimate })) : null;
+    const today = b?.ok && v.rate != null && s.todayUsed != null ? COPY.today(formatMoney(s.todayUsed * v.rate, { approx: !!s.todayIsEstimate })) : null;
     const todayTokens = today && s.todayTokens != null ? COPY.todayTokens(formatCompact(s.todayTokens)) : undefined;
     // 日均花费的写法和推送、日报同一个（burnText）
     const burn = burnText(s, p);
@@ -1100,7 +1102,7 @@ export default function StationsPage() {
                   {v.fixed ? (
                     <span className="m-metric"><small>{COPY.col.burn}</small><b>{v.fx ? formatMoney(v.fx.daily) : EMPTY}</b></span>
                   ) : (
-                    <span className="m-metric" title={money?.cny ? `${money.full}，${money.note}` : undefined}><small>{COPY.col.balance}</small><b>{money ? money.text : EMPTY}</b>{money?.staleLabel && <small>{money.staleLabel}</small>}</span>
+                    <span className="m-metric" title={money?.cny ? `${money.full}，${money.note}` : undefined}><small>{COPY.col.balance}</small><b>{money ? money.text : EMPTY}</b>{v.s.quote && money && <small>{money.cny || money.note}</small>}{money?.staleLabel && <small>{money.staleLabel}</small>}</span>
                   )}
                   <span className="m-metric"><small>{COPY.col.days}</small><b>{v.runway?.text || EMPTY}</b></span>
                   {!v.fixed && !v.archived ? <span className="m-metric m-metric--wide"><small>{COPY.col.burn}</small><span className="m-value">{burnCell(v)}</span></span> : null}
@@ -1310,7 +1312,7 @@ export default function StationsPage() {
 
       <TrendModal station={trendCur} onClose={() => setTrendStation(null)} settings={settings} rules={rules} tz={tz} />
 
-      <StationDrawer ref={drawerRef} types={types} onSaved={onSaved} onOpenChange={setEditorOpen} />
+      <StationDrawer ref={drawerRef} types={types} tz={tz} latest={latestRate} channels={channelOptions.options?.ok ? channelOptions.options.channels : []} onSaved={onSaved} onOpenChange={setEditorOpen} />
       <ChannelsDrawer upstream={channelsOf} channels={channelOptions.options?.ok ? channelOptions.options.channels : []} purchaseRate={rateSnapshotOf(stations.find((station) => station.id === channelsOf?.id)).cnyPerUsd} tz={tz} onClose={() => { setChannelsOf(null); setBinding(false); setUnbinding(null); setSwapping(null); }}
         onBind={() => setBinding(true)} onUnbind={setUnbinding} onSwap={setSwapping} />
       {ownStation ? <>

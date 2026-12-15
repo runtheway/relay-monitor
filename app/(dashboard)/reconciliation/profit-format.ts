@@ -377,9 +377,9 @@ export function footerNotes(page: ProfitPageResponse, ctx: Ctx, hrefs: { upstrea
     const time = (value: number | null) => value == null ? "未确认" : formatZonedTime(value, ctx.tz);
     notes.push({ key: "timing", text: `今日利润为暂估：收入截至 ${time(page.timing.incomeThroughMs)}，成本截至 ${time(page.timing.costThroughMs)}；两侧截止时间可能不同。` });
   }
-  if (page.accountingTotals) notes.push({ key: "coefficient", text: "单位与主站一致；采购系数沿用上游配置，未配置按 1，实扣中的分组和模型倍率不重复相乘。" });
+  if (page.accountingTotals) notes.push({ key: "coefficient", text: ctx.currency === "CNY" ? "收入按自营售价计算，成本按各上游的单位采购成本计算。已结算日期沿用当日价格。" : "主站额度按自营售价折算。分组和模型倍率已计入实扣。" });
   const preview = page.historicalRatePreview;
-  if (preview?.entries) notes.push({ key: "historical", text: `当前范围有 ${preview.entries} 条历史记录未保存完整系数，按历史默认 1 展示；成本合计 ${fmtMoney(preview.costAfter, ctx.currency)}。沿用当前配置会为 ${fmtMoney(preview.costBefore, ctx.currency)}。此处只展示计算变化，历史记录未改写。` });
+  if (preview?.entries && ctx.currency === "USD") notes.push({ key: "historical", text: `当前范围有 ${preview.entries} 条历史记录未保存完整系数，按历史默认 1 展示；成本合计 ${fmtMoney(preview.costAfter, ctx.currency)}。沿用当前配置会为 ${fmtMoney(preview.costBefore, ctx.currency)}。此处只展示计算变化，历史记录未改写。` });
   if (ownLog && finite(ownLog.coveredToMs)) {
     const behind = finite(ownLog.behindMs) ? ownLog.behindMs : (ctx.now ?? Date.now()) - ownLog.coveredToMs;
     if (behind >= OWN_LOG_LAG_MS) notes.push({ key: "lagging", text: COPY.notice.logLagging(formatAsOfTime(ownLog.coveredToMs, ctx.tz, ctx.now)), link: { text: COPY.notice.goSettings, href: hrefs.settings } });
@@ -429,7 +429,7 @@ export function verifyView(detail: ProfitDetailResponse, page: ProfitPageRespons
   if (detail.day === page.today) return { text: COPY.gap.tomorrow, open: false, tone: null };
   const gap = detail.gap;
   if (gap?.usd != null && (gap.state === "over" || gap.state === "under")) {
-    const value = toDisplay(gap.usd, costRate, ctx.currency)!;
+    const value = ctx.currency === "CNY" && gap.cny != null ? gap.cny : toDisplay(gap.usd, costRate, ctx.currency)!;
     return { text: COPY.detail.verify.mismatch(overUnderText(value, ctx.currency)), open: true, tone: "crit" };
   }
   if (gap?.usd != null) return { text: COPY.detail.verify.match, open: false, tone: null };

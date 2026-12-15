@@ -7,6 +7,10 @@ import { assertChannelKeyScope } from "../lib/channel-key-binding.js";
 import { expectedCostForDay } from "../lib/expected-cost-day.js";
 import { pricingTableOf } from "../lib/expected-cost.js";
 import { RECONCILIATION_CALCULATION_VERSION } from "../lib/reconciliation-contract.js";
+import { stitchChannelRevenue } from "../lib/reconciliation-stitch.js";
+import { calculationFromAmounts } from "../lib/reconciliation-accounting.js";
+import { readProcurement, purchaseQuote } from "../lib/procurement.js";
+import { nextRateCheck, readExchangeTable } from "../server/exchange-rates.js";
 import { computeProfit } from "../server/own-helpers.js";
 import { financialSummaryFixture } from "../server/test-support/financial-summary-fixture.js";
 
@@ -20,6 +24,57 @@ const rule = {
   id: "rule-1", ownStationId: "own", upstreamStationId: "up", tokenId: 7, channels: [{ channelId: 1 }],
   timezone: "UTC", billingPolicy: "immediate", costCoverage: "complete", billingEffectiveFrom: startMs,
 };
+
+test("混合额度口径直接合计美元，交换片段顺序不影响收入和利润", () => {
+  const dayOf = (quotaPerUnit, quotaUnits) => ({ quotaPerUnit, channels: [{
+    channelId: 1, billingState: "complete", amountUsd: quotaUnits / quotaPerUnit, quotaUnits,
+  }] });
+  for (let i = 0; i < 200; i++) {
+    const first = dayOf(500000 + i, 1000000);
+    const second = dayOf(1000000 + i, 1000000);
+    for (const pieces of [[first, second], [second, first]]) {
+      const bill = stitchChannelRevenue(pieces, [1]);
+      assert.equal(bill.amountUsd, 1000000 / (500000 + i) + 1000000 / (1000000 + i));
+      assert.equal(calculationFromAmounts(3.5, bill.amountUsd).profitUsd, i === 0 ? -0.5 : bill.amountUsd - 3.5);
+    }
+  }
+});
+
+test("美元站与人民币站统一按实扣算成本，缺少当天以前的汇率时等待", () => {
+  const rates = [{ day: "2026-11-30", rate: 7.1 }, { day: "2026-11-27", rate: 7.2 }];
+  const quote = (input, date = day) => purchaseQuote(readProcurement(input, date), date, rates);
+  const usd = { currency: "USD", mode: "daily", ratio: 1 };
+  assert.equal(quote(usd).rateDay, "2026-11-27");
+  assert.equal(Number((quote(usd).cnyPerUnit * 0.33).toFixed(3)), 2.376);
+  assert.equal(quote(usd, "2026-11-26").cnyPerUnit, null);
+  assert.equal(quote({ ...usd, ratio: 0.8 }, "2026-11-30").cnyPerUnit, 5.68);
+  assert.equal(quote({ ...usd, currency: "CNY", ratio: 0.8 }).cnyPerUnit, 0.8);
+  assert.equal(quote({ ...usd, mode: "fixed", fixedRate: 7 }).cnyPerUnit, 7);
+  assert.throws(() => quote({ ...usd, ratio: null }), { code: "INVALID_PROCUREMENT" });
+  for (const ratio of [1e-9, 200000]) {
+    assert.throws(() => readProcurement({ ...usd, ratio }, day, rates), { code: "INVALID_PROCUREMENT" });
+    assert.equal(purchaseQuote({ ...usd, ratio }, day, rates).cnyPerUnit, null);
+  }
+  const purchases = readProcurement({ ...usd, mode: "weighted", recharges: [
+    { day: "2026-11-27", currency: "CNY", paid: 888, credited: 888 },
+    { day: "2026-11-27", credited: 100, paid: 100, actualCny: 690, feeCny: 10 },
+    { day: "2026-11-28", credited: 200, paid: 185, actualCny: 1280, feeCny: 0 },
+  ] }, day);
+  assert.equal(purchaseQuote(purchases, "2026-11-26", rates).cnyPerUnit, null);
+  assert.equal(purchaseQuote(purchases, "2026-11-27", rates).cnyPerUnit, 7);
+  assert.equal(purchaseQuote(purchases, day, rates).cnyPerUnit, 6.6);
+});
+
+test("按表头读取外汇局百美元报价，更新使用北京时间，失败后 15 分钟重试", () => {
+  const table = '<table class="list"><tr><th>日期</th><th>欧元</th><th>美元</th></tr><tr><td>2026-12-14</td><td>793.42</td><td>670.57</td></tr></table>';
+  assert.deepEqual(readExchangeTable(table, "2026-12-14"), [["2026-12-14", 6.7057]]);
+  assert.throws(() => readExchangeTable(table.replace("美元", "英镑"), day));
+  const release = Date.parse("2026-12-14T01:20:00Z");
+  assert.equal(nextRateCheck(release - 1000, "2026-12-11", false), release);
+  assert.equal(nextRateCheck(release, "2026-12-14", false), release + dayMs);
+  assert.equal(nextRateCheck(release, "2026-12-11", false), release + 900000);
+  assert.equal(nextRateCheck(release, "2026-12-14", true), release + 900000);
+});
 
 test("01 正对照 · 经营统计原样采用利润页的人民币汇总", async () => {
   const summary = financialSummaryFixture({ incomeCny: 40, upstreamCostCny: 14, fixedCostCny: 2 });

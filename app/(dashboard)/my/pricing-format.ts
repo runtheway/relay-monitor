@@ -15,6 +15,7 @@ export type CostSource = {
   costCny: number | null;
   upstreamRatio: number | null;
   buyRate: number | null;
+  quote?: { currency: "USD" | "CNY"; mode: string; rateDay: string | null; ratio: number | null; rate: number | null };
   observedAtMs: number | null;
   reason: string | null;
 };
@@ -409,7 +410,8 @@ export function ratioFromPriceCny(priceCny: number, sellRate: number): number | 
 // 拉齐保底价时按后端 6 位倍率向上取整，避免反算单价因舍入略低于保底价。
 export function ceilRatioFromPriceCny(priceCny: number, sellRate: number): number | null {
   if (!Number.isFinite(priceCny) || priceCny <= 0 || !Number.isFinite(sellRate) || sellRate <= 0) return null;
-  const r = Math.ceil((priceCny / sellRate) * 1e6 - 1e-12) / 1e6;
+  const scaled = (priceCny / sellRate) * 1e6;
+  const r = Math.ceil(scaled - Number.EPSILON * scaled) / 1e6;
   if (!Number.isFinite(r) || r <= 0 || r > MAX_WRITABLE_RATIO) return null;
   return r;
 }
@@ -418,6 +420,13 @@ export function ceilPriceForFloor(floorCny: number, sellRate: number): number | 
   const ratio = ceilRatioFromPriceCny(floorCny, sellRate);
   if (ratio == null) return null;
   return roundRatio(ratio * sellRate);
+}
+
+export function targetPrice(cost: number, margin: number, sellRate: number) {
+  if (!(margin >= 0 && margin < 100)) return null;
+  const price = Math.ceil(cost * 1e4 / (1 - margin / 100) - 1e-9) / 1e4;
+  const ratio = ceilRatioFromPriceCny(price, sellRate);
+  return ratio == null ? null : { price, ratio };
 }
 
 export function priceFromRatio(ratio: number | null | undefined, sellRate: number): number | null {

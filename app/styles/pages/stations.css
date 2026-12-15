@@ -250,3 +250,14 @@ table.jy-data.jy-stations-table td { padding-block: 14px; line-height: 22px; fon
 .jy-key-off { display: flex; flex-direction: column; color: var(--jy-ink-3); }
 .jy-key-off small { font-size: 12px; line-height: 18px; white-space: normal; }
 .jy-key-none { padding: 8px 12px; font-size: 12px; color: var(--jy-ink-3); border-bottom: 1px solid var(--jy-rule-soft, #e5e5e5); }
+
+.jy-procurement, .jy-procurement label { display: grid; gap: 6px; min-width: 0; }
+.jy-procurement { gap: 14px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.jy-procurement > :nth-child(n+3) { grid-column: 1 / -1; }
+.jy-procurement .ant-input-number, .jy-procurement .ant-select { width: 100%; }
+.jy-procurement-preview { background: var(--jy-surface-2, #f5f7fa); border-radius: 8px; padding: 12px 14px; font-variant-numeric: tabular-nums; }
+.jy-procurement-preview p { margin: 3px 0; }
+.jy-recharge { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: end; min-width: 0; padding: 12px 0; border: 0; }
+.jy-recharge legend { font-size: 14px; font-weight: 600; margin: 12px 0 0; }
+.jy-recharge input[type="date"] { min-width: 0; height: 32px; border-radius: 6px; border: 1px solid var(--jy-line, #d9d9d9); padding: 0 6px; background: transparent; color: inherit; }
+@media (max-width: 480px) { .jy-procurement { grid-template-columns: minmax(0, 1fr); } }

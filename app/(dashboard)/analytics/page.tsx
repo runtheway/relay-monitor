@@ -196,7 +196,12 @@ function emptyNote(profit: ProfitPageResponse, fallback: string): React.ReactNod
 function MixPanel({ profit, extra }: { profit: ProfitPageResponse; extra?: React.ReactNode }) {
   const currency = profit.displayCurrency === "CNY" ? "CNY" : "USD";
   const byUpstream = new Map<string, { name: string; value: number }>();
-  for (const row of profit.rows) {
+  const costs = currency === "CNY" ? profit.financialSummary?.costs : null;
+  if (costs) {
+    for (const item of costs) {
+      if (item.mode === "usage" && item.cny != null) byUpstream.set(item.stationId, { name: item.name, value: item.cny });
+    }
+  } else for (const row of profit.rows) {
     const actual = rowMoney(row, currency).actual;
     if (actual == null) continue;
     const id = row.upstream.stationId;

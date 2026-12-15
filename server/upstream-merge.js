@@ -5,10 +5,10 @@
 // 加锁顺序是先 stations 再 rules、links，对账仓库的事务从来不碰 stations 表，不会有锁顺序相反的环。
 import { mergedStationPatches, planUpstreamMerges } from "../lib/upstream-merge.js";
 import { businessTimeZone, dayKeyInTz, shiftDayLabel } from "../lib/business-time.js";
-import { costBasisOf, countsInProfit, rateSnapshotOf } from "../lib/profit.js";
+import { costBasisOf, countsInProfit } from "../lib/profit.js";
 import { stationBusinessVersion } from "../db/store.js";
 import { serializeReconciliationWrite } from "./reconciliation-repository.js";
-import { dailyUsageRows } from "./station-usage.js";
+import { dailyUsageRows, usageUnitCosts } from "./station-usage.js";
 import { aliasesAfterUndo, applyMergeRows, countMerges, listMerges, MERGE_LOG_KIND, MERGE_UNDO_DEPENDENCY, mergeError, newMergeId, readMergeBasis, undoMergeRows } from "../db/upstream-merge-repository.js";
 
 const ESTIMATE_DAYS = [7, 30];
@@ -36,16 +36,21 @@ export async function estimateGroups(rt, groups, { now }) {
   const start = shiftDayLabel(end, -(Math.max(...ESTIMATE_DAYS) - 1));
   const counted = (id) => { const station = rt.store.getWithMerged(id); return !!station && costBasisOf(station) === "usage" && countsInProfit(station); };
   const ids = [...new Set(groups.flatMap((group) => [group.retained.id, ...group.merged.map((station) => station.id)]))].filter(counted);
-  let rows;
+  let rows, rateOf;
   try {
     rows = await dailyUsageRows(rt.pool, ids, start, end);
+    rateOf = await usageUnitCosts(rt, ids.map(id => rt.store.getWithMerged(id)), start, end);
   } catch {
     return groups.map(() => null);
   }
-  const cnyOf = (stationId, usd) => round2(Number(usd) * rateSnapshotOf(rt.store.getWithMerged(stationId)).cnyPerUsd);
+  const costs = rows.map(row => {
+    const unit = rateOf(rt.store.getWithMerged(row.stationId), row.date);
+    return { ...row, cny: unit == null ? null : round2(Number(row.usd) * unit) };
+  });
   return groups.map((group) => {
     if (group.blockers.some((blocker) => blocker.code === "RATE_UNSET_ON_RETAINED")) return null;
     const members = [group.retained, ...group.merged].map((station) => station.id);
+    if (costs.some(row => members.includes(row.stationId) && row.cny == null)) return null;
     // 这一组没有「按量算进利润」的上游：估算前后都是 0，页面不写「¥0.00 → ¥0.00」（像是没花钱），换一句灰字说明原因。
     // 汇率、算不算进利润在这一组里是一致的（不一致就是合不了），所以有一个不算进利润就是「都不算进利润」，否则就是都记了固定成本
     const noCounted = members.some((id) => counted(id)) ? null
@@ -54,9 +59,9 @@ export async function estimateGroups(rt, groups, { now }) {
       const from = shiftDayLabel(end, -(days - 1));
       const sums = new Map(members.map((id) => [id, 0]));
       const covered = new Set();
-      for (const row of rows) {
+      for (const row of costs) {
         if (row.date < from || !sums.has(row.stationId)) continue;
-        sums.set(row.stationId, sums.get(row.stationId) + cnyOf(row.stationId, row.usd));
+        sums.set(row.stationId, sums.get(row.stationId) + row.cny);
         covered.add(row.date);
       }
       const upstreams = members.map((stationId) => ({ stationId, cny: round2(sums.get(stationId)), counted: counted(stationId) }));

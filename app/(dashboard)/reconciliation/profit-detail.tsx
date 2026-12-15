@@ -43,12 +43,15 @@ function KeysTable({ detail, keys, income, cost, incomeRate, costRate, ctx }: { 
   const cells = keys.map((key) => {
     // 这一把 Key 这天的汇率：已固定的天是结账时记的（换上游那天两把 Key 各按各上游的）
     const kc = key.costRate ?? costRate, ki = key.incomeRate ?? incomeRate;
-    const i = toDisplay(key.incomeUsd, ki, ctx.currency), c = ctx.currency === "USD" ? key.costMain !== undefined ? key.costMain : costInMainUnit(key.costUsd, kc, ki) : toDisplay(key.costUsd, kc, ctx.currency), g = i != null && c != null ? i - c : null;
-    return { key, i, c, g };
+    const i = ctx.currency === "CNY" && key.incomeCny !== undefined ? key.incomeCny : toDisplay(key.incomeUsd, ki, ctx.currency);
+    const c = ctx.currency === "USD" ? key.costMain !== undefined ? key.costMain : costInMainUnit(key.costUsd, kc, ki)
+      : key.costCny !== undefined ? key.costCny : toDisplay(key.costUsd, kc, ctx.currency);
+    const raw = ctx.currency === "CNY" && key.rawCny !== undefined ? key.rawCny : toDisplay(key.rawUsd, kc, ctx.currency);
+    return { key, i, c, raw, g: i != null && c != null ? i - c : null };
   });
   const sum = (pick: (item: (typeof cells)[number]) => number | null) => cells.every((item) => pick(item) != null) ? cells.reduce((total, item) => total + pick(item)!, 0) : null;
-  const total = { i: sum((item) => item.i), c: sum((item) => item.c), g: sum((item) => item.g), raw: keys.every((key) => key.rawUsd != null) ? keys.reduce((t, key) => t + key.rawUsd!, 0) : null };
-  const shares = (detail.split?.shares || []).map((share) => text.share(keys.find((key) => Number(key.tokenId) === Number(share.tokenId) && (!share.stationId || key.upstream.stationId === share.stationId))?.name ?? EMPTY, `${Math.round(share.percent)}%`)).join("，");
+  const total = { i: sum((item) => item.i), c: sum((item) => item.c), g: sum((item) => item.g), raw: sum(item => item.raw) };
+  const shares = (detail.split?.shares || []).map((share) => text.share(keys.find((key) => String(key.tokenId) === String(share.tokenId) && (!share.stationId || key.upstream.stationId === share.stationId))?.name ?? EMPTY, `${Math.round(share.percent)}%`)).join("，");
   const money = (value: number | null) => fmtMoney(value, ctx.currency);
   const split = detail.split?.basis === "period" ? "收入按每把 Key 实际使用期间的渠道记录计算。"
     : detail.split?.basis === "raw" ? text.splitRaw(keys.length, shares) : detail.split?.basis === "cost" ? text.splitCost(keys.length, shares) : null;
@@ -56,13 +59,13 @@ function KeysTable({ detail, keys, income, cost, incomeRate, costRate, ctx }: { 
     <p>{text.intro(keys.length)}</p>
     <table className="jy-profit-models jy-profit-keystable">
       <thead><tr><th>{text.col.key}</th><th className="jy-profit-num">{text.col.ratio}</th><th className="jy-profit-num">{text.col.cost}</th><th className="jy-profit-num">{text.col.raw}</th><th className="jy-profit-num">{text.col.income}</th><th className="jy-profit-num">{text.col.gross}</th><th className="jy-profit-num">{text.col.margin}</th></tr></thead>
-      <tbody>{cells.map(({ key, i, c, g }) => <tr key={`${key.upstream.stationId}:${key.tokenId}`}>
+      <tbody>{cells.map(({ key, i, c, raw, g }) => <tr key={`${key.upstream.stationId}:${key.tokenId}`}>
         <td>{withUpstream ? `${key.upstream?.name ?? EMPTY} · ` : ""}{key.name}</td>
         <td className="jy-profit-num">{key.ratio != null ? `×${ratioText(key.ratio)}` : EMPTY}{key.ratioKind === "actual_over_standard" ? <small>{text.ratioKind}</small> : null}</td>
-        <td className="jy-profit-num">{money(c)}</td><td className="jy-profit-num">{key.rawUsd != null ? fmtMoney(toDisplay(key.rawUsd, key.costRate ?? costRate, ctx.currency), ctx.currency) : EMPTY}</td>
+        <td className="jy-profit-num">{money(c)}</td><td className="jy-profit-num">{money(raw)}</td>
         <td className="jy-profit-num">{money(i)}</td><td className="jy-profit-num">{money(g)}</td><td className="jy-profit-num">{g == null ? EMPTY : marginText(g, i)}</td>
       </tr>)}</tbody>
-      <tfoot><tr><td>{COPY.detail.total}</td><td /><td className="jy-profit-num">{money(total.c)}</td><td className="jy-profit-num">{total.raw != null ? fmtMoney(toDisplay(total.raw, costRate, ctx.currency), ctx.currency) : EMPTY}</td><td className="jy-profit-num">{money(total.i)}</td><td className="jy-profit-num">{money(total.g)}</td><td className="jy-profit-num">{total.g == null ? EMPTY : marginText(total.g, total.i)}</td></tr></tfoot>
+      <tfoot><tr><td>{COPY.detail.total}</td><td /><td className="jy-profit-num">{money(total.c)}</td><td className="jy-profit-num">{money(total.raw)}</td><td className="jy-profit-num">{money(total.i)}</td><td className="jy-profit-num">{money(total.g)}</td><td className="jy-profit-num">{total.g == null ? EMPTY : marginText(total.g, total.i)}</td></tr></tfoot>
     </table>
     {split ? <p>{split}</p> : null}
     <p>{text.from(keys.length)}</p>
@@ -85,12 +88,14 @@ function Body({ detail, row, page, ctx }: { detail: ProfitDetailResponse; row: P
   const many = row.channels.length > 1;
   const group = groupText(detail.expected.groupName, detail.expected.groupRatio) || (detail.expected.groupRatio != null ? `×${ratioText(detail.expected.groupRatio)}` : EMPTY);
   const ratio = ratioText(detail.expected.groupRatio) || EMPTY;
-  const admin = adminUsageText(detail.income.adminUsage, income);
+  const admin = adminUsageText(detail.income.adminUsage, usd => ctx.currency === "CNY" && detail.income.adminUsage.cny != null
+    ? fmtMoney(detail.income.adminUsage.cny, ctx.currency) : income(usd));
   const models = detail.expected.byModel || [], missing = detail.expected.missingPriceModels || [];
   const priceTotal = models.reduce<number | null>((sum, model) => sum == null || model.beforeRatioUsd == null ? null : sum + model.beforeRatioUsd, models.length ? 0 : null);
   const totalTokens = detail.expected.tokens ?? (models.length ? models.reduce((sum, model) => sum + (model.inputTokens || 0) + (model.outputTokens || 0) + (model.cacheWriteTokens || 0), 0) : null);
   const gap = detail.gap;
-  const gapValue = gap?.usd == null ? EMPTY : gap.state === "within" ? signedMoney(toDisplay(gap.usd, costRate, ctx.currency), ctx.currency) : overUnderText(toDisplay(gap.usd, costRate, ctx.currency)!, ctx.currency);
+  const gapAmount = ctx.currency === "CNY" && gap?.cny != null ? gap.cny : toDisplay(gap?.usd, costRate, ctx.currency);
+  const gapValue = gapAmount == null ? EMPTY : gap?.state === "within" ? signedMoney(gapAmount, ctx.currency) : overUnderText(gapAmount, ctx.currency);
   const today = detail.day === page.today;
   // 换 Key 的时刻（KEY_CHANGE_RATIO_DIFFERS 的说明用）：定得出写「14:30」，两次读取之间写「15:19–16:05 之间」；带不到就不写时刻
   const keyChangeWhen = (change: { atMs: number | null; between: [number, number] | null } | null | undefined) => change?.between && change.between[0] !== change.between[1]
@@ -101,20 +106,23 @@ function Body({ detail, row, page, ctx }: { detail: ProfitDetailResponse; row: P
   return <div className="jy-profit-detail">
     <Section title={COPY.detail.income} value={incomeTotal}>
       <p>{many ? COPY.detail.incomeFromMany(row.channels.length) : COPY.detail.incomeFrom(channelName(row.channels[0]?.channelId))}{admin ? `，${admin}` : ""}。</p>
-      {many && detail.income.byChannel?.length ? <ul className="jy-profit-detail__list">{detail.income.byChannel.map((item) => <li key={item.channelId}><span>{channelName(item.channelId)}</span><b>{income(item.usd)}</b></li>)}</ul> : null}
+      {many && detail.income.byChannel?.length ? <ul className="jy-profit-detail__list">{detail.income.byChannel.map((item) => <li key={item.channelId}><span>{channelName(item.channelId)}</span><b>{ctx.currency === "CNY" && item.cny != null ? fmtMoney(item.cny, ctx.currency) : income(item.usd)}</b></li>)}</ul> : null}
     </Section>
     <Section title={COPY.detail.actual} value={actualTotal}>
       {detail.unavailable ? <p>{[detail.unavailable.title, detail.unavailable.detail].filter(Boolean).join("。") || COPY.detail.unavailableUnknown}</p>
         : keys ? <KeysTable detail={detail} keys={keys} income={income} cost={cost} incomeRate={incomeRate} costRate={costRate} ctx={ctx} />
           : <p>{COPY.detail.actualFrom(detail.actual.keyName || row.key.name)}</p>}
     </Section>
-    <p className="jy-caption">采购系数 {costRate ?? 1}，主站系数 {incomeRate ?? 1}；未配置按 1。上游实扣已含分组和模型倍率，采购系数只换算一次。</p>
+    {detail.purchases?.length ? detail.purchases.map((p, index) => <div key={index} className="jy-caption">
+      <p>{p.name} · {p.currency === "USD" ? "美元" : "人民币"}结算 · 账单实扣 {fmtMoney(p.debited, p.currency)}</p>
+      <p>{p.mode === "weighted" ? "按充值记录加权平均（含手续费）" : `充值比例 ${p.ratio} · 汇率 ${p.rate ?? "待更新"}${p.rateDay ? " · " + p.rateDay : ""}`} · 单位成本 {p.cnyPerUnit == null ? "待确认" : `¥${p.cnyPerUnit}`}</p>
+    </div>) : <p className="jy-caption">采购系数 {costRate ?? 1}，主站系数 {incomeRate ?? 1}。上游实扣已含分组和模型倍率。</p>}
     <Section title={COPY.detail.gross} value={grossTotal}>
       <p>{COPY.detail.grossFormula}</p>
     </Section>
     <Verify key={`${detail.day}:${verify.open}`} summary={verify}>
-      <p className="jy-caption">扣费对比使用上游原始额度，未乘采购系数；采购系数用于上面的实际成本和利润。</p>
-      <Section title={COPY.detail.expected} value={detail.expected.usd == null ? EMPTY : cost(detail.expected.usd)}>
+      <p className="jy-caption">扣费差额按上游原始额度计算。实扣已含分组和模型倍率。</p>
+      <Section title={COPY.detail.expected} value={ctx.currency === "CNY" && detail.expected.cny != null ? fmtMoney(detail.expected.cny, ctx.currency) : cost(detail.expected.usd)}>
         {today ? <p>{COPY.detail.expectedToday}</p>
           : detail.expected.usd == null && !models.length ? <p>{gapReasonText(detail.expected.reason, missing.map((model) => model.model), { settled: detail.settled, zone: ctx.zoneOf?.(row), keyChangeWhen: keyChangeWhen(detail.expected.keyChange) })}</p>
             : <>
@@ -132,7 +140,7 @@ function Body({ detail, row, page, ctx }: { detail: ProfitDetailResponse; row: P
               </table>
               <p className="jy-caption">{COPY.detail.pricingNote}</p>
               {detail.expected.backfilledAt ? <p className="jy-caption">{COPY.detail.backfilled(formatDayKey(dayKeyInTz(Date.parse(detail.expected.backfilledAt), ctx.tz), ctx.tz))}</p> : null}
-              {many && detail.expected.byChannel?.length ? <ul className="jy-profit-detail__list">{detail.expected.byChannel.map((item) => <li key={item.channelId}><span>{channelName(item.channelId)}</span><b>{cost(item.usd)}</b></li>)}</ul> : null}
+              {many && detail.expected.byChannel?.length ? <ul className="jy-profit-detail__list">{detail.expected.byChannel.map((item) => <li key={item.channelId}><span>{channelName(item.channelId)}</span><b>{ctx.currency === "CNY" && item.cny != null ? fmtMoney(item.cny, ctx.currency) : cost(item.usd)}</b></li>)}</ul> : null}
             </>}
       </Section>
       {missing.length ? <Section title={COPY.detail.missing}>

@@ -21,6 +21,7 @@ export const GET = withAuth(async (request, rt) => {
     ...(activeOwn.length > 1 ? { ownStationConflict: { code: "OWN_STATION_ALREADY_EXISTS", stationIds: activeOwn.map((s) => s.id) } } : {}),
     asOf: checked.length && checked.every(Number.isFinite) ? Math.min(...checked) : null,
     settings: rt.store.settings,
+    exchangeRate: rt.store.exchangeRates?.[0] ?? null,
     // 有几组上游是同一个账号、能不能合：上游列表顶上的提示用（读不到是 null）
     merge: await cachedMergeCounts(rt),
     // 业务时区：页面上的「数据截至」和固定成本的到期日按它写（design/ui-copy-spec.md §6）

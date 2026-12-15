@@ -7,6 +7,7 @@ import { reconciliationSnapshotIdentity, reconciliationConfirmedHistoryRecord } 
 import { RECONCILIATION_LEDGER_COLUMNS } from "../lib/reconciliation-ledger.js";
 import { SETTLE_LOOKBACK_MAX_PER_ROUND } from "../lib/reconciliation-settlement.js";
 import { Store } from "../db/store.js";
+import { applyPurchaseQuote } from "../lib/procurement.js";
 import { canonicalBillingKey, nextBillingEffectiveFrom } from "../lib/reconciliation-scope-policy.js";
 import { reconciliationCoverageText, reconciliationIssue } from "../lib/reconciliation-contract.js";
 import { serializeRuleSourceBinding } from "../lib/reconciliation-scope-policy.js";
@@ -5651,12 +5652,18 @@ test("C2b 中-1：重结用账本里记下的汇率和成本计法，不用现�
   const f = await completedDayFixture(t, { clock: () => now, moduleOptions: { lookbackDelayMs: 0, lookbackBudget: 10, lookbackTimeMs: 60000 } });
   for (const row of f.rows) row.enabled = row.id === "rr_live" ? 1 : 0;
   const [upstream, own] = f.stations;
-  upstream.cnyPerUsd = 7.2; own.cnyPerUsd = 7.1;
+  own.cnyPerUsd = 7.1;
+  upstream.procurement = { currency: "USD", mode: "daily", ratio: 1 };
+  f.rt.store.exchangeRates = [{ day: "2026-10-09", rate: 7.3 }, { day: "2026-10-08", rate: 7.2 }];
+  applyPurchaseQuote(upstream, "2026-10-09", f.rt.store.exchangeRates);
   await f.module.refreshDue(now);
+  assert.equal(upstream.cnyPerUsd, 7.3);
   const revisions = () => f.state.ledger.filter((row) => row.rule_id === "rr_live" && row.bill_date === "2026-10-08").map((row) => [row.revision, Number(row.cost_rate), Number(row.revenue_rate)]);
   assert.deepEqual(revisions(), [[1, 7.2, 7.1]], "前提：第 1 版记下当时的汇率");
   // 现在的设置变了，读数没变：改时间只该重算分段影响的金额，汇率不跟着换，内容相同就不写新版
-  upstream.cnyPerUsd = 6.6; own.cnyPerUsd = 6.5;
+  upstream.procurement = { currency: "CNY", mode: "fixed", ratio: 0.8 };
+  applyPurchaseQuote(upstream, "2026-10-09", f.rt.store.exchangeRates);
+  own.cnyPerUsd = 6.5;
   await f.repository.requestResettle("rr_live", ["2026-10-08"], { now });
   now += 60000;
   await f.module.refreshDue(now);
@@ -5668,6 +5675,11 @@ test("C2b 中-1：重结用账本里记下的汇率和成本计法，不用现�
   now += 60000;
   await f.module.refreshDue(now);
   assert.deepEqual(revisions(), [[1, 7.2, 7.1], [2, 7.2, 7.1]], "新版的汇率等于旧版");
+  for (const row of f.state.ledger.filter(row => row.rule_id === "rr_live" && row.bill_date === "2026-10-08")) {
+    const purchase = row.detail.result.accounting.purchase;
+    assert.deepEqual([purchase.currency, purchase.rateDay, purchase.cnyPerUnit], ["USD", "2026-10-08", 7.2]);
+    assert.equal(row.detail.cny.costCny, Number(row.cost_usd) * 7.2);
+  }
 });
 
 test("C2b 总指挥定的 2：改了绑定以后（C2a 的 blocked 生效），改时间写的重结请求也照样挡，回看不自动结，用户点「重新读取」才结", async (t) => {
@@ -8209,10 +8221,19 @@ test("R1 多天范围按天拼：已经固定的天用账本里存的（扣过�
   assert.equal(settled.downstream.quotaUnits, 220, "10-08 固定的是减过管理员自用的净额");
   const twoDays = { startMs: Date.parse("2026-10-06T16:00:00Z"), endMs: COMPLETED_YESTERDAY.endMs };
   const channelStats = () => f.state.requests.filter((request) => request.host === "own.test" && request.path === "/api/log/stat" && !request.sourceRead).length;
+  const saved = f.repository.tables.ledger.find(item => item.rule_id === "rr_live" && item.bill_date === "2026-10-08");
+  const detail = JSON.parse(saved.detail);
+  const billed = detail.result.downstream;
+  billed.quotaPerUnit *= 2;
+  billed.quotaUnits *= 2;
+  for (const channel of billed.channels) channel.quotaUnits *= 2;
+  saved.detail = JSON.stringify(detail);
   const before = { stats: channelStats(), sources: sourceReads(f) };
   const range = (await f.module.queryRules({ ruleIds: ["rr_live"], preset: "custom", ...twoDays }, { mode: "evaluate", origin: "page" })).results[0];
-  // 10-07 现读：渠道统计 250、管理员没花（日志都在 10-08）；10-08 用账本里的 220
-  assert.equal(range.downstream.quotaUnits, 250 + 220, "两天每一行加起来：10-07 现读 250 + 10-08 账本 220");
+  assert.equal(range.downstream.quotaUnits, 250 + 440);
+  assert.equal(range.downstream.amountUsd, 2.5 + 2.2);
+  assert.equal(range.downstream.channels[0].amountUsd, range.downstream.amountUsd);
+  assert.equal(range.calculation.profitUsd, 4.7 - range.upstream.amountUsd);
   assert.equal(channelStats() - before.stats, 1, "渠道收费统计只现读了没固定的 10-07 一天，10-08 没再读");
   assert.equal(range.downstream.adminUsageAmountUsd, 0.3, "管理员自用也是两天加起来：10-08 账本里的 0.3 加 10-07 的 0");
   assert.equal(range.downstream.state, "complete");
@@ -9150,7 +9171,7 @@ test("采购系数快照：修改配置只影响今天，旧账预览不重结�
   const saved = structuredClone(f.state.ledger);
   upstream.cnyPerUsd = 2;
   const page = await f.module.profitPage({ preset: "yesterday" });
-  assert.equal(page.displayCurrency, "USD");
+  assert.equal(page.displayCurrency, "CNY");
   assert.deepEqual(page.accountingTotals, { income: 7.5, actual: 1.5, gross: 6, fixedCost: 0, net: 6 });
   assert.equal(page.historicalRatePreview.entries, 0);
   assert.deepEqual(f.state.ledger, saved, "读取利润不改历史账本");

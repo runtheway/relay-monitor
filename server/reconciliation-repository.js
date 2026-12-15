@@ -962,6 +962,7 @@ export class ReconciliationRepository {
     if (!ruleIds.length) return [];
     const [rows] = await this.pool.query(
       `SELECT rule_id, revision, cost_basis, cost_rate,
+        JSON_EXTRACT(detail, '$.result.accounting.purchase') AS purchase_quote,
         NULLIF(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.result.accounting.cost.stationId')), 'null') AS billed_station,
         NULLIF(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.result.accounting.purchaseStationId')), 'null') AS purchase_station,
         NULLIF(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.result.accounting.includedInProfit')), 'null') AS included,
@@ -977,6 +978,7 @@ export class ReconciliationRepository {
       ruleId: String(row.rule_id), revision: Number(row.revision), stationId: row.billed_station, purchaseStationId: row.purchase_station,
       canonicalKey: row.canonical_key ?? row.legacy_key, tokenId: row.token == null ? null : Number(row.token),
       included: row.included === "true" ? true : row.included === "false" ? false : null,
+      ...(row.purchase_quote ? { quote: typeof row.purchase_quote === "string" ? JSON.parse(row.purchase_quote) : row.purchase_quote } : {}),
       rate: row.cost_rate == null ? null : Number(row.cost_rate), basis: row.cost_basis,
     }));
   }

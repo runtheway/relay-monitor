@@ -17,6 +17,9 @@ import { Dirty } from "../../components/data-state";
 import { useDrawerEscape } from "../../components/drawer-escape";
 import { ErrorDetail } from "../../components/error-detail";
 import { Icon, Sym } from "../../components/icons";
+import { ProcurementFields } from "./procurement-fields";
+import type { DailyRate } from "../../../lib/client";
+import type { ChannelOption } from "./channel-binding";
 import { StatusText } from "../../components/status";
 import type { Level } from "../../components/status";
 import {
@@ -171,7 +174,7 @@ function keyAgentIssueText(code: string | undefined) {
 function snapshotOf(values: any, purchases: any[]) {
   const v: Record<string, unknown> = {};
   for (const k of FORM_KEYS) v[k] = typeof values?.[k] === "boolean" ? values[k] : String(values?.[k] ?? "");
-  return JSON.stringify([v, purchases.map((p) => [String(p.amount ?? ""), String(p.days ?? ""), p.startDate || ""])]);
+  return JSON.stringify([v, values.procurement, purchases.map((p) => [String(p.amount ?? ""), String(p.days ?? ""), p.startDate || ""])]);
 }
 
 // Form.Item 会给直接子元素注入 checked / onChange / id；外包 label 让整行文字都可点击
@@ -187,10 +190,12 @@ function SwitchRow({ checked, onChange, id, label }: { checked?: boolean; onChan
 export function StationDrawer({
   ref,
   types,
+  tz, latest, channels,
   onSaved,
   onOpenChange,
 }: {
   ref?: Ref<StationDrawerHandle>;
+  tz?: string; latest?: DailyRate | null; channels?: ChannelOption[];
   types: any[];
   // 抽屉开着时列表先不重排（页面用）
   onOpenChange?: (open: boolean) => void;
@@ -240,6 +245,7 @@ export function StationDrawer({
   const typedApiKey = Form.useWatch("apiKey", form);
   const typedPassword = Form.useWatch("password", form);
   const typed: Record<string, unknown> = { accessToken: typedAccessToken, refreshToken: typedRefreshToken, apiKey: typedApiKey, password: typedPassword };
+  const procurement = Form.useWatch("procurement", form);
   const typedRate = Form.useWatch("cnyPerUsd", form);
   const typedBaseUrl = Form.useWatch("baseUrl", form);
   const typedToken = Form.useWatch("token", form);
@@ -279,11 +285,13 @@ export function StationDrawer({
       password: "",
       lowBalanceUsd: station?.lowBalanceUsd ?? "",
       cnyPerUsd: station?.cnyPerUsd ?? "",
+      procurement: station ? station.procurement ?? null : own ? null : { currency: "CNY", ratio: 1, mode: "fixed", fixedRate: 1, recharges: [] },
       includeInProfit: station?.includeInProfit !== false,
       noRenewal: !!station?.noRenewal,
       keyAgentUrl: station?.keyAgentUrl || "",
       keyAgentSecret: "",
     };
+    form.setFieldValue("procurement", null);
     form.setFieldsValue(values);
     const fingerprint = connectionFingerprint(values, station?.id, fieldsFor(values.type));
     setFormFingerprint(fingerprint);
@@ -462,7 +470,7 @@ export function StationDrawer({
       name: String(v.name || "").trim() || (isAuto ? String(detected.name || "") : ""),
       type,
       lowBalanceUsd: String(v.lowBalanceUsd ?? "").trim(),
-      cnyPerUsd: String(v.cnyPerUsd ?? "").trim(),
+      ...(!ownMode && type !== "fixed" && v.procurement ? { procurement: v.procurement } : { cnyPerUsd: String(v.cnyPerUsd ?? "").trim() }),
       includeInProfit: ownMode ? editing?.includeInProfit !== false : !!v.includeInProfit,
       // 金额/天数保持字符串提交，全空行剔除（同旧版）
       fixedPurchases: purchases
@@ -538,6 +546,7 @@ export function StationDrawer({
         setOwnConflict({ code: e.code, stations: e.payload.archivedStations });
         return;
       }
+      if (e?.code === "INVALID_PROCUREMENT") return message.error(e.message);
       const detail = formatOwnStationError(e);
       const text = failureText(COPY.saveFailed, e);
       message.error(detail ? `${text}（${detail}）` : text);
@@ -646,12 +655,12 @@ export function StationDrawer({
           <Form.Item
             label={isOwnStation ? COPY.sellPrice : COPY.rate}
             name="cnyPerUsd"
-            hidden={isFixed}
+            hidden={isFixed || (!isOwnStation && !!procurement)}
             extra={isOwnStation ? (rateText ? COPY.rateNow(rateText) : COPY.sellExample) : `${rateText ? COPY.rateNow(rateText) : COPY.rateExample}${COPY.rateBalance}`}
           >
             <Input placeholder={isOwnStation ? COPY.sellPlaceholder : COPY.ratePlaceholder} inputMode="decimal" autoComplete="off" />
           </Form.Item>
-          <Form.Item label={COPY.lowBalance} name="lowBalanceUsd" hidden={isFixed} extra={COPY.lowBalanceDesc}>
+          <Form.Item label={COPY.lowBalance} name="lowBalanceUsd" hidden={isFixed} extra={procurement && !isOwnStation ? `按上游原始余额（${procurement.currency === "USD" ? "美元" : "人民币"}）提醒，留空使用全局提醒线。` : COPY.lowBalanceDesc}>
             <Input placeholder={COPY.lowBalancePlaceholder} inputMode="decimal" autoComplete="off" />
           </Form.Item>
           <Form.Item name="noRenewal" valuePropName="checked" hidden={isFixed} extra={COPY.noRenewalDesc}>
@@ -907,6 +916,10 @@ export function StationDrawer({
             <Input />
           </Form.Item>
         )}
+        {!ownMode && <Form.Item name="procurement" hidden={isFixed}>
+          <ProcurementFields latest={latest} tz={tz || "Asia/Shanghai"} ratios={[...new Set((channels || []).flatMap((c) =>
+            c.upstreamStationId === editing?.id && c.tokenRatio != null ? [c.tokenRatio] : []))]} />
+        </Form.Item>}
         {ownMode ? costFields : (
           <Collapse
             className="jy-stations-more"

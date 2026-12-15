@@ -28,6 +28,7 @@ const stationWriteStatus = new Map([
 
 export function stationWriteError(error) {
   const { code, archivedStations, expectedAccountId, actualAccountId, scope } = error;
+  if (code === "INVALID_PROCUREMENT") return { status: 400, body: { code, error: error.message } };
   const status = stationWriteStatus.get(code);
   if (!status) throw error;
   return { status, body: { code, error: code === "SAVE_FAILED" ? "保存失败，请稍后重试" : errorText({ code }), ...(archivedStations ? { archivedStations } : {}),

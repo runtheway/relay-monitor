@@ -10,7 +10,7 @@ export function DailyCostPanel({ profit, tz, emptyText }: { profit: ProfitPageRe
   const currency = profit.displayCurrency === "CNY" ? "CNY" : "USD";
   const days = (profit.dailyCost || []).map((item) => ({
     day: item.day,
-    value: currency === "CNY" && item.actualCostCny != null ? item.actualCostCny : item.actualCostMain ?? item.actualCostUsd,
+    value: currency === "CNY" ? item.actualCostCny : item.actualCostMain ?? item.actualCostUsd,
     today: item.day === profit.today,
   }));
   const max = Math.max(0, ...days.map((d) => d.value || 0));
@@ -30,7 +30,7 @@ export function DailyCostPanel({ profit, tz, emptyText }: { profit: ProfitPageRe
             </div>
             <ul className="jy-daily-cost" aria-label={COPY.panel.daily}>
               {days.map((d, index) => (
-                <li key={d.day} className={d.today ? "is-today" : undefined} title={`${formatDayKey(d.day, tz)}：${money(d.value || 0)}${d.today ? `（${COPY.todayLegend}）` : ""}`}>
+                <li key={d.day} className={d.today ? "is-today" : undefined} title={`${formatDayKey(d.day, tz)}：${d.value == null ? "待确认" : money(d.value)}${d.today ? `（${COPY.todayLegend}）` : ""}`}>
                   <span className="jy-daily-cost__track">
                     <span className="jy-daily-cost__bar" style={{ height: `${((d.value || 0) / axisMax) * 100}%` }} />
                   </span>

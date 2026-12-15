@@ -1,6 +1,7 @@
 // ---- 用量统计（分模型 / 分时间）------------------------------------------------
 import { withAuth, json } from "../../../lib/api.js";
 import { queryStationUsage } from "../../../lib/providers.js";
+import { usageUnitCosts } from "../../../server/station-usage.js";
 import { errorCodeOf } from "../../../lib/error-copy.js";
 import { dayKeyInTz, dayStartInTz, isValidTimeZone, shiftDayLabel } from "../../../lib/business-time.js";
 
@@ -34,15 +35,43 @@ export const GET = withAuth(async (request, rt) => {
   }
   const endMs = now;
 
-  const stations = await Promise.all(store.list().filter((s) => s.type !== "fixed" && (!stationId || (stationId === "all" ? !s.isOwn : s.id === stationId))).map(async (s) => {
+  const selected = store.list().filter((s) => s.type !== "fixed" && (!stationId || (stationId === "all" ? !s.isOwn : s.id === stationId)));
+  const rateOf = await usageUnitCosts(rt, selected, dayKeyInTz(startMs, tz), dayKeyInTz(now, tz));
+  const stations = await Promise.all(selected.map(async (s) => {
     const meta = { id: s.id, name: s.name, type: s.type, cnyPerUsd: s.cnyPerUsd ?? null, isOwn: !!s.isOwn };
     const previousSession = JSON.stringify(s.s2Tokens);
     try {
+      const prices = new Map();
+      const unitCostAt = s.quote ? (time) => {
+        if (time == null) return null;
+        if (!prices.has(time)) prices.set(time, rateOf(s, dayKeyInTz(time, tz)));
+        return prices.get(time);
+      } : null;
       const u = await queryStationUsage(s, {
-        startMs, endMs, granularity, tz,
+        startMs, endMs, granularity, tz, unitCostAt,
         exactWindow: range === "24h",
         wantToday: range === "today",
       });
+      if (s.quote) meta.quote = s.quote;
+      if (unitCostAt) {
+        let debit = 0, cost = 0;
+        for (const point of u.trend) {
+          const rate = unitCostAt(point.t);
+          point.costCny = rate == null && point.cost > 0 ? null : point.cost * rate;
+          if (point.costCny == null) meta.purchasePending = true;
+          debit += point.cost;
+          cost += point.costCny;
+        }
+        if (s.type !== "newapi" && range !== "today") {
+          const vary = new Set(prices.values()).size > 1;
+          meta.modelEstimate = vary;
+          for (const model of u.models) {
+            model.costCny = debit > 0 ? model.cost * cost / debit : model.cost > 0 ? null : 0;
+            if (model.costCny == null) meta.purchasePending = true;
+          }
+        }
+        if (range === "today" && s.quote.cnyPerUnit == null) meta.purchasePending = true;
+      }
       return { ...meta, ok: true, ...u };
     } catch (err) {
       // code 给界面归类（§8.2），error 是原文（lib/providers.js 已打码）

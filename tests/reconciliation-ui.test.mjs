@@ -1635,7 +1635,7 @@ test("自营业务两行 8 + 4：每日收入只画收入、不再读 /api/analy
     throw new Error("unexpected my fixture API: " + url.pathname);
   }, undefined, false, null, "/my");
   t.after(() => release());
-  const busy = slow.locator(".jy-page[aria-busy=true]");
+  const busy = slow.locator(".jy-page [aria-busy=true]").filter({ has: slow.locator(".jy-grid-8-4") });
   await busy.waitFor();
   for (const name of ["这段时间的用量", "每日收入", "消费最多的用户", "预计花费"]) await busy.getByRole("region", { name, exact: true }).waitFor();
   assert.equal(await busy.getByText("收入与上游成本").count(), 0);
@@ -2712,7 +2712,7 @@ test("加上游只填地址和访问令牌：离开令牌栏就试读，下面�
   assert.deepEqual([creates[0].type, creates[0].name, creates[0].accessToken, creates[0].userId, creates[0].baseUrl], ["newapi", "演示·主力账号", "pat-123", "7", "https://api.example.com"]);
 });
 
-test("上游资源：采购倍率只在渠道弹窗展示，乘采购系数、默认 1；零值和缺失区分，刷新更新（桌面、平板和手机）", async (t) => {
+test("上游资源：参考成本在渠道弹窗展示，按上游倍率乘单位成本；零值和缺失区分，刷新更新（桌面、平板和手机）", async (t) => {
   const at = Date.now(), reads = [];
   let refreshed = false;
   const up = (id, name) => ({ id, name, type: "newapi", baseUrl: `https://${id}.test`, monitorEnabled: true, balance: { ok: true, remaining: 100, checkedAt: new Date().toISOString() } });
@@ -2740,15 +2740,15 @@ test("上游资源：采购倍率只在渠道弹窗展示，乘采购系数、�
   await shot(page, "stations-key-ratios-1440");
   await cell("共用 Key 上游").getByRole("button").click();
   const shared = page.getByRole("dialog", { name: "共用 Key 上游的渠道" });
-  await shared.getByText("采购倍率 2.40×", { exact: true }).first().waitFor();
-  assert.equal(await shared.getByText("采购倍率 2.40×", { exact: true }).count(), 2, "同一把 Key 的渠道使用同一个采购系数");
-  await shared.getByText("上游倍率 1.00× × 采购系数 2.40", { exact: true }).first().waitFor();
+  await shared.getByText("参考成本 ¥2.40", { exact: true }).first().waitFor();
+  assert.equal(await shared.getByText("参考成本 ¥2.40", { exact: true }).count(), 2, "同一把 Key 的渠道使用同一个采购系数");
+  await shared.getByText("上游倍率 1.00× × 单位成本 ¥2.40", { exact: true }).first().waitFor();
   await page.keyboard.press("Escape"); await shared.waitFor({ state: "hidden" });
   await cell("不同倍率上游").getByRole("button").click();
   const drawer = page.getByRole("dialog", { name: "不同倍率上游的渠道" });
-  await drawer.getByText("采购倍率 2.80×", { exact: true }).waitFor();
-  await drawer.getByText("采购倍率 —", { exact: true }).waitFor();
-  await drawer.getByText("上游倍率 1.40× × 采购系数 2.00", { exact: true }).waitFor();
+  await drawer.getByText("参考成本 ¥2.80", { exact: true }).waitFor();
+  await drawer.getByText("参考成本 —", { exact: true }).waitFor();
+  await drawer.getByText("上游倍率 1.40× × 单位成本 ¥2.00", { exact: true }).waitFor();
   assert.match(await drawer.innerText(), /Key 10.*读取于/s);
   assert.match(await drawer.locator(".jy-key-ratio").first().getAttribute("title"), /上游当前分组配置/);
   await page.waitForFunction(() => { const r = document.querySelector(".jy-channels-drawer")?.getBoundingClientRect(); return r && r.width > 250 && r.right <= innerWidth + 1; });
@@ -2756,12 +2756,12 @@ test("上游资源：采购倍率只在渠道弹窗展示，乘采购系数、�
   await page.keyboard.press("Escape"); await drawer.waitFor({ state: "hidden" });
   await cell("零倍率上游").getByRole("button").click();
   const zero = page.getByRole("dialog", { name: "零倍率上游的渠道" });
-  await zero.getByText("采购倍率 0.00×", { exact: true }).waitFor();
-  await zero.getByText("上游倍率 0.00× × 采购系数 1.00", { exact: true }).waitFor();
+  await zero.getByText("参考成本 ¥0.00", { exact: true }).waitFor();
+  await zero.getByText("上游倍率 0.00× × 单位成本 ¥1.00", { exact: true }).waitFor();
   await page.keyboard.press("Escape"); await zero.waitFor({ state: "hidden" });
   await page.getByRole("button", { name: "刷新当前页面数据", exact: true }).click();
   await cell("共用 Key 上游").getByRole("button").click();
-  await shared.getByText("采购倍率 2.64×", { exact: true }).first().waitFor();
+  await shared.getByText("参考成本 ¥2.64", { exact: true }).first().waitFor();
   assert.ok(reads.includes("true"));
   await page.keyboard.press("Escape"); await shared.waitFor({ state: "hidden" });
   for (const width of [768, 390, 320]) {
@@ -2769,8 +2769,8 @@ test("上游资源：采购倍率只在渠道弹窗展示，乘采购系数、�
     const container = width < 768 ? page.locator(".jy-stations-m li", { hasText: "不同倍率上游" }).first() : cell("不同倍率上游");
     assert.equal(await container.locator(".jy-key-ratio").count(), 0);
     await container.getByRole("button", { name: "不同倍率上游的渠道", exact: true }).click();
-    await drawer.getByText("采购倍率 2.80×", { exact: true }).waitFor();
-    await drawer.getByText("上游倍率 1.40× × 采购系数 2.00", { exact: true }).waitFor();
+    await drawer.getByText("参考成本 ¥2.80", { exact: true }).waitFor();
+    await drawer.getByText("上游倍率 1.40× × 单位成本 ¥2.00", { exact: true }).waitFor();
     await page.waitForFunction(() => { const r = document.querySelector(".jy-channels-drawer")?.getBoundingClientRect(); return r && r.width > 250 && r.right <= innerWidth + 1 && r.left >= -1; });
     await shot(page, `stations-key-ratio-drawer-${width}`);
     await page.keyboard.press("Escape"); await drawer.waitFor({ state: "hidden" });

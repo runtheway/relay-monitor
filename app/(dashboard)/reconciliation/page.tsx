@@ -5,7 +5,7 @@
 import "../../styles/pages/reconciliation.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { OWN_CONSUME_LOG_CHECKED } from "../../components/recheck-consume-log";
-import { Alert, Button, Drawer, Grid } from "antd";
+import { Alert, Button, Drawer, Grid, Segmented } from "antd";
 import { api, readWorkflowDestination } from "../../../lib/client";
 import type { ProfitPageResponse, ProfitRow, WorkflowDestination } from "../../../lib/client";
 import { DESTINATION_CHANGED, workflowActionMeta } from "../../../lib/workflow-actions";
@@ -50,8 +50,9 @@ export default function ReconciliationPage() {
   const tz = data?.tz || data?.range?.timezone;
   // 这一行上游算一天的时区：从绑定配置里取（只给「这个上游按 UTC+5:30 算一天」那一句用）
   const rules: any[] = config?.rules || [];
-  const ctx: Ctx = useMemo(() => ({ currency: data?.displayCurrency === "CNY" ? "CNY" : "USD", tz: tz || "",
-    zoneOf: (row: ProfitRow) => rules.find((rule) => row.ruleIds.includes(rule.id))?.timezone || tz }), [data?.displayCurrency, tz, rules]);
+  const [unit, setUnit] = useState<"CNY" | "USD" | null>(null);
+  const ctx: Ctx = useMemo(() => ({ currency: unit ?? data?.displayCurrency ?? "CNY", tz: tz || "",
+    zoneOf: (row: ProfitRow) => rules.find((rule) => row.ruleIds.includes(rule.id))?.timezone || tz }), [unit, data?.displayCurrency, tz, rules]);
   // 自营站点的收费记录读到哪儿了（表下面那一行）：页面加载时顺带读一次 /api/settings
   const [ownLog, setOwnLog] = useState<{ coveredToMs?: number | null; behindMs?: number | null } | null>(null);
   // 「重新检查」按钮（app/components/recheck-consume-log.tsx）点完以后，重读自己这一页的数据（按钮点了才读，不是打开页面就读；R2）
@@ -157,6 +158,7 @@ export default function ReconciliationPage() {
 
   return <div className="jy-page jy-profit-page">
     <div className="jy-profit-head">
+      {page.financialSummary && <Segmented size="small" aria-label="金额单位" options={[{ value: "CNY", label: "人民币" }, { value: "USD", label: "主站额度" }]} value={ctx.currency} onChange={(value) => setUnit(value === "CNY" ? "CNY" : "USD")} />}
       <span className="jy-profit-caption">{switching ? "" : rangeCaption(page, ctx)}</span>
       {!switching && page.timing?.provisional ? <span className="jy-profit-timing">
         收入截至 {page.timing.incomeThroughMs == null ? "未确认" : formatZonedTime(page.timing.incomeThroughMs, tz)}
@@ -165,6 +167,7 @@ export default function ReconciliationPage() {
       </span> : null}
     </div>
 
+    {!!page.pendingPurchases?.length && <Alert type="warning" showIcon title={`${page.pendingPurchases.join("、")} 等待采购成本，今天的利润尚未计入`} />}
     {destinationAlert}
     {error ? <RefreshFailedBanner asOf={Number.isFinite(asOf) ? asOf : null} tz={tz} error={error} onRetry={() => void state.load(activeWindow)} retrying={querying} /> : null}
     {ownIncome ? <div className="jy-banner" role="alert">

@@ -53,6 +53,7 @@ import { connectionDiagnostic, upstreamErrorDetail } from "../lib/connection-tes
 import { applyScopePolicy, billingProviderOf, canonicalBillingKey, completedBillingDayWindow, scopePolicyIssues, reconciliationBillingSchedule, isCompletedBillingWindow,
   isScopedBillingPolicy, reconciliationAccountingStart, startOfBillingDay, scopeRecalculatedInWindow } from "../lib/reconciliation-scope-policy.js";
 import { ledgerDecimal, ledgerEntryForSettlement, ledgerPurchaseEvidence, ledgerReference, ledgerSettlement } from "../lib/reconciliation-ledger.js";
+import { applyPurchaseQuote } from "../lib/procurement.js";
 import { splitWindowByDays, stitchChannelRevenue } from "../lib/reconciliation-stitch.js";
 import { SETTLE_LOOKBACK_MAX_PER_ROUND, SETTLE_LOOKBACK_MS, SETTLE_MAX_AUTO_ATTEMPTS, RESETTLE_KEPT_REASONS, RESETTLE_MAX_AGE_MS, RESETTLE_REASON_SELECTED_HISTORY, afterArchive, isSettleableWindow, resettleShrunkInfo, sameShrunkAfter, isSettledAt, reasonKindOf, settleRetryDelayMs, settlementOutcome, settlementPrecheck, settlementRecheck } from "../lib/reconciliation-settlement.js";
 import { isActiveOwnStation, stationBusinessVersion } from "../db/store.js";
@@ -629,7 +630,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       // 财务配置同样决定缓存、在途结果和结账口径；编辑固定采购或汇率后必须重新核算未固定窗口。
       version: createHash("sha256").update(JSON.stringify([rt._reconciliationBillingGeneration || 0,
         stations.map((station) => [station.id, !!station.isOwn, station.archivedAt || null, credentialFingerprint(station),
-          costBasisOf(station), rateSnapshotOf(station), station.isOwn ? resoldAdminKeyBasis(station.resoldAdminKeys ?? []) : null])])).digest("hex") };
+          costBasisOf(station), rateSnapshotOf(station), station.quote, station.isOwn ? resoldAdminKeyBasis(station.resoldAdminKeys ?? []) : null])])).digest("hex") };
   };
   const sourceState = (rule) => {
     if (!Object.keys(rule.sourceBinding || {}).length && isScopedBillingPolicy(rule.billingPolicy)) return { version: "missing-confirmation", status: "unavailable" };
@@ -2924,7 +2925,11 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         if (priorLedger && !matchesAccountingBasis(rule, priorLedger.accountingBasis, window)) resettle = true;
       }
       const savedLedger = resettle && priorLedger ? ledgerReference(priorLedger) : null;
+      const billDate = dayKeyInTz(window.startMs, rule.timezone);
+      if (settle && upstream?.procurement?.mode === "daily") await rt.exchange?.ready;
+      if (settle) applyPurchaseQuote(upstream, billDate, rt.store.exchangeRates);
       const financialSnapshot = ratesFor({ own, upstream, saved: savedLedger });
+      let purchase = upstream?.quote;
       // 回填轮换给同一渠道另建了规则。原账已经固定的主站售价仍是当天的收入依据。
       if (settle && !probe && !priorLedger && rule.rotationStartMs != null && billDayOf(window)) {
         const previous = [...ownerRegistry.accountingRules.values()].filter((item) => item.rotationEndMs != null && item.rotationEndMs <= rule.rotationStartMs
@@ -2964,6 +2969,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           target = evidence.find((item) => item.ruleId === rule.id && belongs(item)) ?? evidence.find(belongs);
         }
         if (target) {
+          purchase = target.quote;
           financialSnapshot.cost = target.rate == null ? { cnyPerUsd: 1, source: "default" } : { cnyPerUsd: target.rate, source: "configured" };
           financialSnapshot.costBasis = target.basis ?? costBasisOf(upstream);
           // 同一绑定原有的未核实日保留待核；借用其他绑定的采购价格不能抹去目标账号的有效开关。
@@ -2972,6 +2978,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         } else {
           const [day] = await repository.listFixedCostDays([upstream.id], billDayOf(window), billDayOf(window));
           // 固定采购日保存了当时的系数，历史空值按 1。旧 usage 日记录只保存计法，cost_rate 始终为空。
+          if (day?.costRate != null || day?.basis === "fixed") purchase = null;
           financialSnapshot.cost = day?.costRate != null ? { cnyPerUsd: day.costRate, source: "configured" }
             : day?.basis === "fixed" ? { cnyPerUsd: 1, source: "default" } : rateSnapshotOf(upstream);
           financialSnapshot.costBasis = ["fixed", "usage"].includes(day?.basis) ? day.basis : costBasisOf(upstream);
@@ -2985,6 +2992,8 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           : await settledResult(rule, window, all);
         if (settled) return settled;
       }
+      if (!probe && financialSnapshot.costBasis === "usage" && financialSnapshot.cost.source === "pending")
+        return pendingResult(rule, window, purchase?.mode === "weighted" ? "当日没有可用的充值记录" : "等待美元汇率");
       if (!settle && liveUnattributed) return unattributedSub2Result(rule, window);
       const ownAvailable = isActiveOwnStation(own) && own.type === "newapi" && ownStation()?.id === own.id;
       if (!ownAvailable && (currentOwn?.isOwn || currentOwn?.archivedAt)) return pendingResult(rule, window, issueText("OWN_BILLING_UNAVAILABLE"), { code: "OWN_BILLING_UNAVAILABLE" });
@@ -3396,7 +3405,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         if (!upstreamResult.error && upstreamResult.state !== "complete" && upstreamResult.state !== "pending" && !upstreamResult.emptySecondWindow) {
           segmentIssues.push(upstreamSide({ code: "UPSTREAM_CAPABILITY_UNVERIFIED", scope: "upstream", detail: issueText("UPSTREAM_CAPABILITY_UNVERIFIED"), observedAt: Date.now() }));
         }
-        const downstreamUsd = downstreamUnavailable ? null : downstreamResult.quotaUnits / downstreamResult.quotaPerUnit;
+        const downstreamUsd = downstreamUnavailable ? null : downstreamResult.amountUsd;
         if (!upstreamUnavailable && !downstreamUnavailable && upstreamUsd <= 0 && downstreamUsd > 0) {
           // 今天（实时）照读到的数算、不加提醒（上游账单晚到几分钟很常见；满 1 小时才提示「可能换了 Key」，见下面 CHANNEL_KEY_IDLE_TODAY）；
           // 过去的天、别的窗口照旧：这是「用量还没到」的读取类问题，不算毛利
@@ -3432,7 +3441,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
             dataThroughMs: downstreamResult.dataThroughMs ?? segmentWindow.endMs,
             quotaUnits: downstreamResult.quotaUnits,
             quotaPerUnit: downstreamResult.quotaPerUnit,
-            amountUsd: downstreamUnavailable ? null : downstreamUsd,
+            amountUsd: downstreamUsd,
             knownAmountUsd: downstreamResult.knownAmountUsd,
             // 这段收入里减掉的管理员自用（own-revenue-plan 第一节），计算明细「其中管理员自用 $x，不算收入」用；没有时是 0
             adminUsageQuotaUnits: downstreamResult.adminUsageQuotaUnits ?? 0, adminUsageAmountUsd: downstreamResult.adminUsageAmountUsd ?? null,
@@ -3472,14 +3481,15 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         const billingRows = segmentResults.map((segment) => segment.downstream.channels?.find((item) => item.channelId === channel.channelId)).filter(Boolean);
         const complete = billingRows.length === segmentResults.length && billingRows.every((item) => item.billingState === "complete" && item.amountUsd != null);
         const quotaUnits = billingRows.reduce((sum, item) => sum + (item.quotaUnits ?? 0), 0);
+        const amountUsd = complete ? billingRows.reduce((sum, item) => sum + item.amountUsd, 0) : null;
         return {
           ...channel,
           billingState: complete ? "complete" : billingRows.some((item) => item.billingState === "complete") ? "partial" : "unavailable",
           quotaUnits: complete ? quotaUnits : null,
-          amountUsd: complete ? billingRows.reduce((sum, item) => sum + (item.amountUsd ?? 0), 0) : null,
-          knownAmountUsd: complete ? billingRows.reduce((sum, item) => sum + item.amountUsd, 0) : billingRows.some((item) => item.amountUsd != null)
-            ? billingRows.reduce((sum, item) => sum + (item.amountUsd ?? 0), 0) : null,
-          share: completeDownstream && complete ? (downstreamUnits > 0 ? quotaUnits / downstreamUnits : 0) : null,
+          amountUsd,
+          knownAmountUsd: amountUsd ?? (billingRows.some((item) => item.amountUsd != null)
+            ? billingRows.reduce((sum, item) => sum + (item.amountUsd ?? 0), 0) : null),
+          share: completeDownstream && complete ? (downstreamUsd > 0 ? amountUsd / downstreamUsd : 0) : null,
         };
       });
       // 今天就提醒换 Key（CHANNEL_KEY_IDLE_TODAY，提示类，只亮感叹号：这一行照读到的数算、进今天的合计，不藏）。条件和结账时的 CHANNEL_KEY_NO_USAGE 一样，
@@ -3576,6 +3586,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           policy: ACCOUNTING_POLICY, basis: accountingBasis(rule, window), ruleId: rule.id, scopeVersion: rule.scopeVersion,
           keyVerification: rule.keyVerification ?? null,
           includedInProfit, purchaseStationId: rule.upstreamStationId,
+          ...(purchase && costBasis === "usage" ? { purchase } : {}),
           ...(correctedPurchaseRevision == null ? {} : { correctedPurchaseRevision }),
           binding: reconciliationRuleEvidence(rule, evidenceMetadata ? {
             provider: platform, baseUrl: onboardingBaseUrl(upstream.baseUrl), accountId: String(evidenceMetadata.accountId ?? evidenceMetadata.userId),
@@ -3707,8 +3718,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         state: evidence.downstream.state || "unavailable",
         quotaUnits: evidence.downstream.quotaUnits,
         quotaPerUnit: evidence.downstream.quotaPerUnit,
-        amountUsd: evidence.downstream.state === "complete" && Number.isFinite(evidence.downstream.quotaUnits) && Number.isFinite(evidence.downstream.quotaPerUnit) && evidence.downstream.quotaPerUnit > 0
-          ? evidence.downstream.quotaUnits / evidence.downstream.quotaPerUnit : null,
+        amountUsd: evidence.downstream.amountUsd,
         knownAmountUsd: evidence.downstream.knownAmountUsd ?? null,
         successfulCount: evidence.downstream.successfulCount ?? 0,
         expectedCount: evidence.downstream.expectedCount ?? rule.channels.length,
@@ -4004,6 +4014,11 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       revenueRate: configuredRate(financialSnapshot.income), costRate: configuredRate(financialSnapshot.cost),
       costBasis: financialSnapshot.costBasis, expectedCostUsd: expected?.usd ?? null, gapReason: expected?.reason ?? null, tokens: expected?.tokens ?? null,
       keys: result.upstreamKeys?.length ? result.upstreamKeys : null }) : null;
+    if (ledgerEntry && result.accounting?.purchase) {
+      const revenueCny = ledgerEntry.revenueUsd * ledgerEntry.revenueRate;
+      const costCny = ledgerEntry.costUsd * ledgerEntry.costRate;
+      ledgerEntry.detail.cny = { revenueCny, costCny, grossProfitCny: revenueCny - costCny };
+    }
     // 重结读出来的收入或上游成本比账本最新一版少一半以上（日志过了保留期之类）：不写新版，等人确认（手动「重新读取」才覆盖）。
     // 记 RESETTLE_SHRUNK 的状态行由 settleDay 写；页面上这天还是已固定的旧数
     // 确认了（confirmShrink）：确认框里写的「重算」数（confirmedAfter）和这次再读到的不一样、或者根本没带，照旧挡下、把新的数记下来再让人看一眼（直接调接口也绕不过），
@@ -4162,7 +4177,8 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const upstream = upstreamStation(result.rule.upstreamStationId), ledger = result.ledger;
       const { income, cost, costBasis } = ratesFor({ own: upstreamStation(result.rule.ownStationId), upstream, saved: ledger, costBasis: result.costBasis });
       const rates = { income: { stationId: result.rule.ownStationId, ...income }, cost: { stationId: result.rule.upstreamStationId, ...cost }, costBasis };
-      const enriched = Object.assign(result, { rates, ownSource: source, scope: result.scope || reconciliationBillingSchedule(result.rule),
+      const purchase = ledger ? ledger.purchase : costBasis === "usage" && result.window.endMs > dayStartInTz(dayKeyInTz(now, result.rule.timezone), result.rule.timezone) ? upstream?.quote : null;
+      const enriched = Object.assign(result, { rates, ...(purchase ? { purchase } : {}), ownSource: source, scope: result.scope || reconciliationBillingSchedule(result.rule),
         billingTimezone: result.billingTimezone || commonBillingTimezone(result.window, [result.upstream, result.downstream]),
         amountBasis: result.amountBasis || { id: "channel-billing-usd-v3", currency: "USD", billingSource: RECONCILIATION_BILLING_SOURCE,
           calculationVersion: RECONCILIATION_CALCULATION_VERSION, conversion: provider === "sub2api" ? "provider_cost_usd" : provider === "newapi" ? "quota_per_unit" : null } });
@@ -4578,11 +4594,12 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           else {
             const ratio = metadata.platform === "sub2api" ? metadata.keyGroupRatios?.[token.group] : metadata.groups?.[token.group]?.ratio;
             const buyRate = Number(station.cnyPerUsd);
+            if (station.quote) source.quote = station.quote;
             source.observedAtMs = metadata.readAt ?? cached.at;
             if (Number.isFinite(ratio) && ratio >= 0) source.upstreamRatio = ratio;
             if (Number.isFinite(buyRate) && buyRate > 0) source.buyRate = buyRate;
             if (source.upstreamRatio == null) source.reason = "上游未提供当前分组倍率";
-            else if (source.buyRate == null) source.reason = "未设置上游汇率";
+            else if (source.buyRate == null) source.reason = station.quote ? "等待采购成本" : "未设置上游汇率";
             else if (Number.isFinite(ratio * buyRate)) Object.assign(source, { kind: "usage", costCny: ratio * buyRate });
             else source.reason = "上游参考价格超出范围";
           }
@@ -4837,21 +4854,25 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const billingZones = new Set(includedResults.map(({ rule }) => rule.timezone));
       const differentBillingWindow = profitWindow && [...billingZones].some((zone) => !sameTimeZone(zone, tz) &&
         labels.some((day) => [day, shiftDayLabel(day, 1)].some((edge) => dayStartInTz(edge, zone) !== dayStartInTz(edge, tz))));
+      const pendingPurchases = labels.includes(todayLabel) ? [...new Set(results
+        .filter(({ rule, rates }) => rates?.cost?.source === "pending" && rates.costBasis === "usage" && !excludedDays.get(rule.id)?.has(todayLabel)
+          && (rule.rotationEndMs ?? rule.archivedAtMs ?? Infinity) > dayStartInTz(todayLabel, rule.timezone))
+        .map(({ rule }) => upstreamStation(rule.upstreamStationId).name))] : [];
       const financialSummary = { incomeCny, upstreamCostCny, fixedCostCny: r2(fixedCostCny), ...summary,
         totalCostCny: upstreamCostCny == null ? null : r2(upstreamCostCny + fixedCostCny), profitCny: summary.netProfitCny, marginPct: summary.netMarginPct,
         incomeDaily, adminUsageCny, resoldCny: null, resoldKeys: resoldAdminKeysOf(own).map((key) => ({ ...key, usd: null, cny: null })),
-        costs: [...costs.values(), ...fixedCosts].map((item) => ({ ...item, cny: r2(item.cny) })).sort((a, b) => b.cny - a.cny),
+        costs: [...costs.values(), ...fixedCosts].map((item) => ({ ...item, cny: item.cny == null ? null : r2(item.cny) })).sort((a, b) => b.cny - a.cny),
         unmatched: [], excludedStationIds: [...excludedStationIds], rateUnsetStations: [],
         ...(legacyInclusionDays.length ? { legacyInclusionDays } : {}),
-        warnings: [...(!complete && incomeCny != null ? ["部分渠道账单未读全，金额仅含已确认部分"] : []),
+        warnings: [...pendingPurchases.map((name) => `${name} 等待采购成本，今天的利润尚未计入`), ...(!complete && incomeCny != null ? ["部分渠道账单未读全，金额仅含已确认部分"] : []),
           ...(differentBillingWindow ? ["部分渠道按各自账单时区的同一日期核算，起止时间与主站不同"] : [])],
-        warningCodes: [...(!complete && incomeCny != null ? ["partial_billing"] : []),
+        warningCodes: [...(pendingPurchases.length ? ["purchase_pending"] : []), ...(!complete && incomeCny != null ? ["partial_billing"] : []),
           ...(differentBillingWindow ? ["billing_timezones"] : [])], estimated: false, complete,
         windowDays: Math.round((window.endMs - window.startMs) / DAY_MS * 10) / 10,
         ...(incomeCny == null ? { incomeUnconfirmed: !results.length && excludedStationIds.size
           ? { errorCode: "NO_INCLUDED_GROUPS", error: "所选日期没有算进利润的上游绑定" }
           : { errorCode: ownIssue?.code || "WAITING_FOR_BILL", error: issueText(ownIssue?.code || "WAITING_FOR_BILL") } } : {}) };
-      return { ...page, financialSummary, asOf, tz, displayCurrency: response.displayCurrency, fixedCostUsd, fixedCostCny, fixedCostMain, accountingTotals, coverage, timing, historicalRatePreview, legacyInclusionDays, legacyInclusionReview,
+      return { ...page, financialSummary, asOf, tz, pendingPurchases, displayCurrency: "CNY", fixedCostUsd, fixedCostCny, fixedCostMain, accountingTotals, coverage, timing, historicalRatePreview, legacyInclusionDays, legacyInclusionReview,
         netProfitUsd: page.pageTotals.grossProfitUsd != null && fixedCostUsd != null ? page.pageTotals.grossProfitUsd - fixedCostUsd : null,
         ownIncomeUnavailable: ownIssue ? { code: ownIssue.code } : null,
         unlinkedChannelCount: coverage.channels.filter((channel) => channel.status === "unlinked").length,

@@ -13,6 +13,8 @@ import { api } from "../../../lib/client";
 import { DEFAULT_BUSINESS_TIME_ZONE } from "../../../lib/business-time";
 import { MIN_PASSWORD_LENGTH, consoleFailureText, describeError, errorText, requiredText } from "../../../lib/error-copy";
 import { EMPTY, formatInt, formatZonedDate, formatZonedDateTime } from "../../../lib/format";
+import { ExchangePanel } from "./exchange-panel";
+import type { ExchangeStatus } from "../../../lib/client";
 import { Panel } from "../../components/panel";
 import { Dirty, ErrorState, PanelSkeleton, SaveState } from "../../components/data-state";
 import { commitOnLeave, useAutoSave, useSaveQueue } from "../../components/use-auto-save";
@@ -106,6 +108,7 @@ export default function SettingsPage() {
   const [tz, setTz] = useState(DEFAULT_BUSINESS_TIME_ZONE);
   // 接口明确说没加密才提示；老接口不带这个字段时不提示
   const [plainSecrets, setPlainSecrets] = useState(false);
+  const [exchange, setExchange] = useState<ExchangeStatus | null>(null);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [settingsLoading, setSettingsLoading] = useState(true);
   const [settingsError, setSettingsError] = useState<unknown>(null);
@@ -191,6 +194,7 @@ export default function SettingsPage() {
     setSettingsLoading(true);
     try {
       const result = await api("/api/settings");
+      setExchange(result.exchange);
       if (result.tz) setTz(result.tz);
       const days = result.settings.historyRetentionDays == null ? null : Number(result.settings.historyRetentionDays);
       interval.sync(result.settings.refreshIntervalSec);
@@ -789,6 +793,7 @@ export default function SettingsPage() {
 
           </div>
           <div className="jy-stack">
+            {showOthers && exchange && <ExchangePanel initial={exchange} />}
             {meLoaded ? accountPanel : <PanelSkeleton title={COPY.account} lines={4} />}
             {showOthers ? (
               <Panel title={COPY.about}>

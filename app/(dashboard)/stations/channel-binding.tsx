@@ -32,21 +32,21 @@ export function useChannelOptions(ownStationId: string | null | undefined, reloa
 
 export type Upstream = { id: string; name: string; address?: string };
 
-function KeyRatio({ channel, purchaseRate, tz }: { channel: ChannelOption; purchaseRate: number; tz: string }) {
+function KeyRatio({ channel, purchaseRate, tz }: { channel: ChannelOption; purchaseRate: number | null; tz: string }) {
   const ratio = channel.tokenRatio;
   const format = (value: number) => value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 });
   const title = ratio == null ? CHANNEL_BINDING.ratioUnread : [CHANNEL_BINDING.ratioSource,
     channel.tokenRatioReadAt ? CHANNEL_BINDING.ratioReadAt(formatZonedDateTime(channel.tokenRatioReadAt, tz)) : ""].filter(Boolean).join(" · ");
   return <div className="jy-channels-ratio">
-    <div className="jy-key-ratio" title={title}>{CHANNEL_BINDING.ratio} <b>{ratio == null ? "—" : `${format(ratio * purchaseRate)}×`}</b></div>
-    <div className="jy-key-ratio-formula"><span>{CHANNEL_BINDING.upstreamRatio} {ratio == null ? "—" : `${format(ratio)}×`}</span>{" × "}<span>{CHANNEL_BINDING.purchaseRate} {format(purchaseRate)}</span></div>
+    <div className="jy-key-ratio" title={title}>{CHANNEL_BINDING.ratio} <b>{ratio == null || purchaseRate == null ? "—" : `¥${format(ratio * purchaseRate)}`}</b></div>
+    <div className="jy-key-ratio-formula"><span>{CHANNEL_BINDING.upstreamRatio} {ratio == null ? "—" : `${format(ratio)}×`}</span>{" × "}<span>{CHANNEL_BINDING.purchaseRate} {purchaseRate == null ? "待确认" : `¥${format(purchaseRate)}`}</span></div>
     {channel.tokenRatioReadAt ? <span className="jy-caption">{CHANNEL_BINDING.ratioReadAt(formatZonedDateTime(channel.tokenRatioReadAt, tz))}</span> : null}
   </div>;
 }
 
 // 右边抽屉：这个上游下挂着的渠道
 export function ChannelsDrawer({ upstream, channels, purchaseRate, tz, onClose, onBind, onUnbind, onSwap }: {
-  upstream: Upstream | null; channels: ChannelOption[]; purchaseRate: number; tz: string; onClose: () => void; onBind: () => void; onUnbind: (channel: ChannelOption) => void; onSwap: (channel: ChannelOption) => void;
+  upstream: Upstream | null; channels: ChannelOption[]; purchaseRate: number | null; tz: string; onClose: () => void; onBind: () => void; onUnbind: (channel: ChannelOption) => void; onSwap: (channel: ChannelOption) => void;
 }) {
   const screens = Grid.useBreakpoint();
   const mine = useMemo(() => channels.filter((item) => item.upstreamStationId === upstream?.id).sort((a, b) => String(a.sinceDay).localeCompare(String(b.sinceDay)) || a.channelId - b.channelId), [channels, upstream]);

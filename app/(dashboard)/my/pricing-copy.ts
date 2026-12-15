@@ -61,7 +61,7 @@ export const PRICING_COPY = Object.freeze({
   costFixedOnly: (n: number) => `${n} 条固定采购渠道`,
   costEmpty: "暂无参考成本",
   costSourcesToggle: "来源",
-  costCaveat: "参考成本由上游分组倍率与采购系数折算，用于提醒防倒挂；实际盈亏请看每日利润。",
+  costCaveat: "参考成本按上游分组倍率和每单位额度成本计算。实际盈亏请看每日利润。",
 
   // 专属价表
   tableTitle: "客户专属价",

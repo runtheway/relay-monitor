@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import mysql from "mysql2/promise";
+import { usageUnitCosts } from "../server/station-usage.js";
 import { ensureSchema, rehashBillingCapabilities } from "./pool.js";
 import { billingCapabilityAliases, createBillingCapabilityStorage, wrappedBillingIdentity } from "../lib/billing-capability-storage.js";
 import { defineChannelHealthStoreContract } from "../server/test-support/channel-health-store-contract.js";
@@ -25,6 +26,7 @@ import { tmpdir } from "node:os";
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { applyPurchaseQuote } from "../lib/procurement.js";
 import { Store } from "./store.js";
 import { isCiphertext, secretKeyOf } from "./secrets.js";
 import { UpstreamKeyLogStore } from "./upstream-key-log-store.js";
@@ -63,7 +65,7 @@ async function seedLegacySchema(pool) {
   const tables = ["upstream_key_log_windows", "channel_monitor_links", "reconciliation_fixed_cost_days", "reconciliation_settlement_state", "reconciliation_ledger", "reconciliation_billing_capabilities", "reconciliation_alert_state", "reconciliation_snapshots",
     "own_log_pending", "channel_health_attempts", "channel_health_state", "channel_health_actions", "group_pricing_revisions", "group_pricing_user_assignments", "group_pricing_channel_groups",
     "reconciliation_segment_keys", "reconciliation_rule_segments", "reconciliation_rule_channels", "reconciliation_rules",
-    "station_daily_usage", "history_points", "meta", "stations"];
+    "usd_cny_rates", "station_daily_usage", "history_points", "meta", "stations"];
   for (const table of tables) await pool.query(`DROP TABLE IF EXISTS ${table}`);
   await pool.query(`CREATE TABLE stations (
     id VARCHAR(32) PRIMARY KEY, pos INT NOT NULL DEFAULT 0, doc JSON NOT NULL,
@@ -648,8 +650,8 @@ test("MySQL 8 migration and onboarding transactions", { timeout: 60000 }, async 
   const billStart = Date.parse("2026-10-08T00:00:00Z"), billEnd = Date.parse("2026-10-09T00:00:00Z");
   const historySource = { stationId: "history-own", provider: "newapi", baseUrl: "https://original-own.fixture.invalid",
     accountId: "21", namespaceKey: "original-history-namespace" };
-  async function historyRule(tokenId) {
-    return reconciliation.createRule({ upstreamStationId: "history-upstream", ownStationId: "history-own", tokenId,
+  async function historyRule(tokenId, upstreamStationId = "history-upstream") {
+    return reconciliation.createRule({ upstreamStationId, ownStationId: "history-own", tokenId,
       tokenName: `Current Key ${tokenId}`, fixedGroup: "current", timezone: "Asia/Shanghai", billingPolicy: "legacy-v3",
       ownSource: historySource, channels: [{ channelId: tokenId, name: "Current member" }] });
   }
@@ -677,6 +679,42 @@ test("MySQL 8 migration and onboarding transactions", { timeout: 60000 }, async 
       [ledgerInsertValues({ ruleId: rule.id, billDate, revision, versionId: null, timezone: "UTC", startMs, endMs, revenueUsd: 10.25, costUsd: 6,
         revenueRate, costRate, costBasis, source, detail, settledAt })]);
   }
+
+  await t.test("美元站重启后沿用报价，历史采购成本与后续汇率和充值配置分离", async () => {
+    const rates = [{ day: "2026-10-08", rate: 7.2 }, { day: "2026-10-07", rate: 7 }];
+    await pool.query("INSERT INTO usd_cny_rates (rate_day, cny_per_usd) VALUES ?", [rates.map(row => [row.day, row.rate])]);
+    await ensureSchema(pool);
+    const [saved] = await pool.query("SELECT DATE_FORMAT(rate_day, '%Y-%m-%d') AS day, cny_per_usd AS rate FROM usd_cny_rates ORDER BY rate_day DESC");
+    assert.deepEqual(saved.map(row => ({ ...row, rate: Number(row.rate) })), rates);
+    const store = await new Store(pool).load();
+    store.setExchangeRates(rates);
+    const upstream = await store.add({ type: "newapi", name: "美元站", baseUrl: "https://example.invalid",
+      procurement: { currency: "USD", ratio: 1, mode: "daily" } });
+    assert.equal(upstream.cnyPerUsd, 7.2);
+    const restored = await new Store(pool).load();
+    restored.setExchangeRates(rates);
+    const earlier = { ...restored.get(upstream.id) };
+    applyPurchaseQuote(earlier, "2026-10-07", rates);
+    assert.equal(earlier.quote.cnyPerUnit, 7);
+    const entry = savedBill();
+    entry.result.accounting = { purchase: earlier.quote, purchaseStationId: upstream.id };
+    const rule = await historyRule(206, upstream.id);
+    const startMs = billStart - 86400000;
+    await pool.query(`INSERT INTO reconciliation_ledger (${RECONCILIATION_LEDGER_COLUMNS.join(", ")}) VALUES (?)`,
+      [ledgerInsertValues({ ruleId: rule.id, billDate: "2026-10-07", revision: 1, timezone: "UTC", startMs, endMs: billStart,
+        revenueUsd: 10, costUsd: 6, revenueRate: 6.8, costRate: 7, costBasis: "usage", source: "settle", detail: entry, settledAt: Date.now() })]);
+    await restored.update(upstream.id, { procurement: { currency: "CNY", mode: "fixed", ratio: 0.8 } });
+    restored.setExchangeRates([{ day: "2026-10-09", rate: 7.3 }, ...rates]);
+    assert.equal(restored.get(upstream.id).cnyPerUsd, 0.8);
+    const [evidence] = await reconciliation.listDayPurchaseEvidence([rule.id], { startMs, endMs: billStart, timezone: "UTC" });
+    assert.equal(evidence.rate, 7);
+    assert.deepEqual(evidence.quote, earlier.quote);
+    const current = restored.get(upstream.id);
+    const rateOf = await usageUnitCosts({ pool, store: restored }, [current], "2026-10-07", "2026-10-09");
+    assert.equal(rateOf(current, "2026-10-07"), 7);
+    assert.equal(rateOf(current, "2026-10-09"), 0.8);
+    assert.equal(restored.get(legacyStation.id).procurement, undefined);
+  });
 
   const originalHistoryRule = await historyRule(201);
   await t.test("ledger history lists the newest revision per day with saved facts and no secrets", async () => {
@@ -1044,7 +1082,8 @@ defineGroupPricingStoreContract("MySQL 8", async () => {
 test("MySQL 8 渠道健康尝试按索引分批清理，保留 14 天边界", async () => {
   const conn = await contractPool.getConnection();
   try {
-    await conn.query("CREATE TEMPORARY TABLE channel_health_attempts LIKE channel_health_attempts");
+    const [[schema]] = await conn.query("SHOW CREATE TABLE channel_health_attempts");
+    await conn.query(schema["Create Table"].replace("CREATE TABLE", "CREATE TEMPORARY TABLE"));
     const cutoff = Date.now() - CHANNEL_HEALTH_RETENTION_MS;
     const sourceId = channelHealthSourceId("retention", "fixture");
     for (const [slotMs, count] of [[cutoff - 1, 10001], [cutoff, 1000]]) {

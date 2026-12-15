@@ -200,7 +200,7 @@ function reportFigures(rt, { own, tz, dayStart, byModel, byUser, daily, profit, 
     const tail = view.state === "empty" ? null : view.days === Infinity ? NO_SPEND_TEXT
       : burn ? `${T.burn} ${burn}${view.days != null ? `，${T.runway(formatDays(view.days))}` : ""}` : null;
     return {
-      name, state, level: view.level, tail, amount: amount.text, amountSub: amount.cny || RATE_UNSET,
+      name, state, level: view.level, tail, amount: amount.text, amountSub: amount.cny || (s.quote ? amount.note : RATE_UNSET),
       text: [amount.full, state, tail].filter(Boolean).join("，"),
     };
   });

@@ -1,6 +1,8 @@
 // MySQL 持久化的 Store：公开 API 与 v1（JSON 文件版 lib/store.js）逐字一致。
 // 设计：内存缓存 this.data 保持 v1 数据形状，所有读走内存（同步 getter 不变），
 // 所有写通过 save() 串行化写透 MySQL——消费方（26 个端点/告警/日报）零改动。
+import { applyPurchaseQuote, readProcurement } from "../lib/procurement.js";
+import { businessTimeZone, dayKeyInTz } from "../lib/business-time.js";
 import { hashPassword, INITIAL_PASSWORD, verifyPassword } from "../lib/auth.js";
 import { normalizeOffPeriods } from "../lib/consume-log.js";
 import { resoldAdminKeyBasis } from "../lib/own-log-bucket.js";
@@ -218,6 +220,7 @@ export class Store {
   // secretKey：db/secrets.js 的 loadSecretKey() 解析出的主密钥；不给就明文读写（单测默认如此，不读环境变量）
   constructor(pool, { secretKey = null } = {}) {
     this.pool = pool;
+    this.exchangeRates = [];
     this._secretKey = secretKey;
     // 密文复用：每一处上次写库时的 { text, sealed }。内容没变就沿用那份密文，免得每次刷新都把所有站点改写一遍；
     // 写库失败也不用回滚，那份密文本身是有效的
@@ -236,6 +239,12 @@ export class Store {
       auth: null, // { username, hash, salt }
       notifications: { channels: [], rules: { ...DEFAULT_RULES } },
     };
+  }
+
+  setExchangeRates(rates) {
+    this.exchangeRates = rates;
+    const day = dayKeyInTz(Date.now(), businessTimeZone());
+    for (const station of this.data.stations) applyPurchaseQuote(station, day, rates);
   }
 
   async load() {
@@ -765,6 +774,11 @@ export class Store {
       // 兜底当成换 Key 窗口的起点——只要不晚于真正换的那一刻就不会漏钱（见 key-agent-identify.js）
       keyAgentLastSuccessAtMs: null,
     };
+    if (input.procurement && !station.isOwn && station.type !== "fixed") {
+      const day = dayKeyInTz(Date.now(), businessTimeZone());
+      station.procurement = readProcurement(input.procurement, day, this.exchangeRates);
+      applyPurchaseQuote(station, day, this.exchangeRates);
+    }
     clearHiddenCredentials(station);
     if (onboardingOrigin !== undefined) station.onboardingOrigin = originMarker(onboardingOrigin);
     return this._saveChange(() => {
@@ -822,6 +836,16 @@ export class Store {
       }
       const promotingOwn = !s.isOwn && !!patch.isOwn;
       if ("isOwn" in patch) s.isOwn = !!patch.isOwn;
+      if (s.isOwn || s.type === "fixed") {
+        if (s.quote) {
+          s.quote = null;
+          s.cnyPerUsd = numOrNull(patch.cnyPerUsd);
+        }
+      } else if (s.procurement || patch.procurement) {
+        const day = dayKeyInTz(Date.now(), businessTimeZone());
+        if (patch.procurement) s.procurement = readProcurement({ recharges: s.procurement?.recharges, ...patch.procurement }, day, this.exchangeRates);
+        applyPurchaseQuote(s, day, this.exchangeRates);
+      }
       if ("monitorEnabled" in patch) s.monitorEnabled = patch.monitorEnabled !== false;
       if (patch.archived === false) s.archivedAt = null;
       if (s.monitorEnabled === false) s.isOwn = false;

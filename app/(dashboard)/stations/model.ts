@@ -95,7 +95,7 @@ export type StationView = {
   issue: ConnectionIssue | null;
   checkedAt: string | null;
   // 折人民币用的汇率，没设置时是 1（§7）
-  rate: number;
+  rate: number | null;
   // 排序用的可用天数；null 表示算不出，排在最后
   sortDays: number | null;
   runway: RunwayView;

@@ -12,7 +12,7 @@ import { STATION_TABS } from "../../../lib/brand.js";
 import { DEFAULT_BUSINESS_TIME_ZONE } from "../../../lib/business-time.js";
 import { BINDING_COPY, ONBOARDING_TYPES } from "../../../lib/channel-onboarding.js";
 import { ERROR_CATEGORIES, describeError, errorText, failureSentence, failureText } from "../../../lib/error-copy.js";
-import { EMPTY, FIXED_COST_TEXT, NOTHING_TO_HANDLE, RATE_UNSET_PARITY, formatAsOf, formatDayZone, formatRate, formatUsd, formatZonedDate, formatZonedDateTime, formatZonedRange, refreshFailedText } from "../../../lib/format";
+import { EMPTY, FIXED_COST_TEXT, NOTHING_TO_HANDLE, RATE_UNSET_PARITY, formatAsOf, formatDayZone, formatRate, formatMoney, formatUsd, formatZonedDate, formatZonedDateTime, formatZonedRange, refreshFailedText } from "../../../lib/format";
 import { COVERAGE_ANSWERS, COVERAGE_QUESTION, coverageAnswerOption, fillIssueCopy, reconciliationChannelStatus, reconciliationIssue } from "../../../lib/reconciliation-contract.js";
 import { reconciliationChannelName, reconciliationKeyName, reconciliationKeyNamer } from "../../../lib/reconciliation-view.js";
 import { DESTINATION_CHANGED, HISTORY_KEPT, SUB2API_UNBIND_DAY, testReadText, workflowActionMeta } from "../../../lib/workflow-actions.js";
@@ -439,7 +439,7 @@ export function useAccountCenter({
           {resource.purposes.billingRuleIds.length ? <span className="jy-tag jy-tag--info">{BINDING_COPY.bindingCount(resource.purposes.billingRuleIds.length)}</span> : null}
         </div>
         <p className="jy-caption">{resource.baseUrl}</p>
-        <p className="jy-caption">余额提醒线：{resource.lowBalanceUsd == null ? COPY.globalLine : formatUsd(resource.lowBalanceUsd)}；汇率：{formatRate(resource.cnyPerUsd) || RATE_UNSET_PARITY}；{resource.includeInProfit ? COPY.inProfit : COPY.notInProfit}{resource.noRenewal ? `；${COPY.noRenewal}` : ""}</p>
+        <p className="jy-caption">余额提醒线：{resource.lowBalanceUsd == null ? COPY.globalLine : (resource.quote?.currency === "CNY" ? formatMoney : formatUsd)(resource.lowBalanceUsd)}；{resource.quote ? resource.cnyPerUsd == null ? "等待采购成本" : `每单位额度 ${resource.cnyPerUsd} 元` : `汇率：${formatRate(resource.cnyPerUsd) || RATE_UNSET_PARITY}`}；{resource.includeInProfit ? COPY.inProfit : COPY.notInProfit}{resource.noRenewal ? `；${COPY.noRenewal}` : ""}</p>
         {!resource.purposes.monitor ? <p className="jy-caption">{COPY.pausedHint}</p> : null}
         <div className="jy-accounts-actions">
           {original && !compact

@@ -74,6 +74,10 @@ export async function ensureSchema(pool) {
     v JSON NOT NULL,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS usd_cny_rates (
+    rate_day DATE PRIMARY KEY,
+    cny_per_usd DECIMAL(10,6) NOT NULL
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
   await pool.query(`CREATE TABLE IF NOT EXISTS channel_monitor_links (
     own_station_id VARCHAR(32) NOT NULL,
     channel_id BIGINT NOT NULL,
@@ -250,6 +254,7 @@ export async function ensureSchema(pool) {
   await addIndexIfMissing(pool, "reconciliation_snapshots", "idx_reconciliation_snapshot_segment", "(segment_id)");
   // 写快照前「先读出同一把 Key 的那一组绑定」（计划 P1c）走这个索引；解除的绑定也留着，表会越来越大
   await addIndexIfMissing(pool, "reconciliation_rules", "idx_reconciliation_rule_token", "(token_id, archived_at)");
+  await addIndexIfMissing(pool, "reconciliation_rules", "idx_reconciliation_owner", "(own_station_id, id)");
   // Legacy rules get exactly one open segment. The deterministic 32-byte ID
   // fits this table even if a historic rule ID used its full column width.
   // We deliberately do not invent old transitions or ratios that facts cannot prove.

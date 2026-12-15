@@ -7,9 +7,9 @@ import { withAuth, json } from "../../../lib/api.js";
 import {
   businessTimeZone, dayKeyInTz, dayRangeInTz, shiftDayLabel, weekdayHourInTz,
 } from "../../../lib/business-time.js";
-import { amortizeFixedCost, costBasisOf, countsInProfit, purchasesOf, rateSnapshotOf } from "../../../lib/profit.js";
+import { amortizeFixedCost, costBasisOf, countsInProfit, purchasesOf } from "../../../lib/profit.js";
 import { hasRawWindowCoverage, summarizeCoverage } from "./coverage.js";
-import { dailyUsageRows } from "../../../server/station-usage.js";
+import { dailyUsageRows, usageUnitCosts } from "../../../server/station-usage.js";
 import { cachedMergeCounts } from "../../../server/upstream-merge.js";
 import { forEachPointWithBaseline, usageDropsAccumulator } from "../../../db/history.js";
 
@@ -19,7 +19,7 @@ const r4 = (v) => Math.round(v * 10000) / 10000;
 const SLOT_MS = 15 * 60 * 1000;
 
 // 花费时段（热力图）要读窗口里全部原始快照（30 天约 200 万行、1.7 秒），页面每 30 秒轮询一次：
-// 读出来算好的「哪几天有快照」和每个上游 168 格（星期 × 小时）的美元合计按时间缓存 10 分钟，键是上游集合 + 窗口起点 + 时区 + 今天是哪天。
+// 读出来算好的「哪几天有快照」和每个上游各日各时段的原始扣费合计按时间缓存 10 分钟，键是上游集合 + 窗口起点 + 时区 + 今天是哪天。
 // 格子按小时，晚 10 分钟没关系；汇率在每次请求时再乘，改了马上生效。重启或过期以后第一次照旧现读。
 // 「今天有没有快照」不用缓存里的：零点刚过时今天可能还没有点，存进去会让「原始历史不完整」挂 10 分钟。今天的由每次现查的最新一点判断。
 // 计划 P2 加按小时的汇总表以后删掉这个缓存。
@@ -46,7 +46,6 @@ function heatSource(rt, stationIds, startMs, nowMs, tz) {
 // 原来每个点做一次相关子查询找前一个点，会把整段历史读一遍。
 async function readHeatSource(pool, stationIds, startMs, nowMs, tz) {
   const rawDates = new Set();
-  // 每个 15 分钟算完就按业务时区的「星期 × 24 + 小时」加到这个上游的 168 格里（乘汇率之前的美元），不留各个时段。
   // cells 记下各格第一次出现的先后，请求时按这个顺序出结果，和原来按时段逐个累加时的顺序一样。
   const hours = new Map(), cells = [], seen = new Set();
   const slotDrops = usageDropsAccumulator(startMs, Number.MAX_SAFE_INTEGER, (t) => Math.floor(t / SLOT_MS), { onBucket: ({ stationId, bucket: slot, usd }) => {
@@ -54,8 +53,11 @@ async function readHeatSource(pool, stationIds, startMs, nowMs, tz) {
     const { weekday, hour } = weekdayHourInTz(slot * SLOT_MS, tz);
     const cell = weekday * 24 + hour;
     if (!seen.has(cell)) { seen.add(cell); cells.push(cell); }
-    if (!hours.has(stationId)) hours.set(stationId, new Float64Array(168));
-    hours.get(stationId)[cell] += usd;
+    const day = dayKeyInTz(slot * SLOT_MS, tz);
+    if (!hours.has(stationId)) hours.set(stationId, new Map());
+    const days = hours.get(stationId);
+    if (!days.has(day)) days.set(day, { weekday, usage: new Float64Array(24) });
+    days.get(day).usage[hour] += usd;
   } });
   let lastSlot = null, lastDay = null;
   await forEachPointWithBaseline(pool, stationIds, startMs, Number.MAX_SAFE_INTEGER, (row) => {
@@ -107,7 +109,7 @@ export const GET = withAuth(async (request, rt) => {
   const monitoredStations = stations.filter((station) => station.type !== "fixed");
   const monitoredStationIds = monitoredStations.map((station) => station.id);
   const byId = new Map(stations.map((station) => [station.id, station]));
-  const rateOf = (station) => rateSnapshotOf(station).cnyPerUsd;
+  const rateOf = await usageUnitCosts(rt, monitoredStations, start, end);
 
   // 每站每日消耗（$）：从日汇总读取，不随原始历史规模增长而变慢（合并上游清单的成本估算读同一份，server/station-usage.js）。
   const dailyRows = await dailyUsageRows(pool, stationIds, start, end);
@@ -170,23 +172,31 @@ export const GET = withAuth(async (request, rt) => {
       coverage: rawCoverage,
     };
     if (available) {
-      // 每格：各上游这一格的美元合计乘它现在的汇率，再相加（汇率改了马上生效）
-      const rated = [...hours].map(([stationId, usd]) => [usd, rateOf(byId.get(stationId))]);
-      heatmap = cells.map((cell) => {
-        let cny = 0;
-        for (const [usd, rate] of rated) if (usd[cell] > 0) cny += usd[cell] * rate;
-        return { weekday: Math.floor(cell / 24), hour: cell % 24, cny: r2(cny) };
-      });
+      const totals = new Float64Array(168);
+      for (const [stationId, dates] of hours) {
+        for (const [day, { weekday, usage }] of dates) {
+          const rate = rateOf(byId.get(stationId), day);
+          if (rate == null) heatmapAvailability = { available: false, reason: "purchase-pending", coverage: rawCoverage };
+          else usage.forEach((amount, hour) => { totals[weekday * 24 + hour] += amount * rate; });
+        }
+      }
+      if (heatmapAvailability.available) heatmap = cells.map((cell) => ({
+        weekday: Math.floor(cell / 24), hour: cell % 24, cny: r2(totals[cell]),
+      }));
     }
   }
 
   const daily = [];
-  const totalUsd = new Map();
+  const totalUsd = new Map(), totalCny = new Map();
   for (const row of dailyRows) {
     const station = byId.get(row.stationId);
     if (!station) continue;
     const usd = Number(row.usd);
-    daily.push({ date: row.date, stationId: row.stationId, usd: r4(usd), cny: r2(usd * rateOf(station)) });
+    const rate = rateOf(station, row.date);
+    const cny = rate == null && usd !== 0 ? null : usd * rate;
+    daily.push({ date: row.date, stationId: row.stationId, usd: r4(usd), cny: cny == null ? null : r2(cny) });
+    const total = totalCny.get(row.stationId);
+    totalCny.set(row.stationId, total === null || cny == null ? null : (total ?? 0) + cny);
     totalUsd.set(row.stationId, (totalUsd.get(row.stationId) || 0) + usd);
   }
 
@@ -218,7 +228,7 @@ export const GET = withAuth(async (request, rt) => {
       costBasis: costBasisOf(station),
       cnyPerUsd: station.cnyPerUsd ?? null,
       totalUsd: r4(usd),
-      totalCny: r2(usd * rateOf(station)),
+      totalCny: totalCny.get(station.id) === null ? null : r2(totalCny.get(station.id) ?? 0),
       fixedCny: fixedTotal.get(station.id) || 0,
       runway: prediction ? { etaDays: prediction.etaDays, burnPerDay: prediction.burnPerDay, basis: prediction.basis } : null,
     };

@@ -114,6 +114,7 @@ test("对账 schema 缺列或索引时使用 MySQL 8 兼容的普通 ALTER", asy
     "ALTER TABLE reconciliation_rules ADD COLUMN key_idle_token_id BIGINT NULL",
     "ALTER TABLE reconciliation_snapshots ADD INDEX idx_reconciliation_snapshot_segment (segment_id)",
     "ALTER TABLE reconciliation_rules ADD INDEX idx_reconciliation_rule_token (token_id, archived_at)",
+    "ALTER TABLE reconciliation_rules ADD INDEX idx_reconciliation_owner (own_station_id, id)",
     "ALTER TABLE reconciliation_rule_day_keys ADD COLUMN yielded TINYINT NOT NULL DEFAULT 0",
     "ALTER TABLE channel_health_state ADD COLUMN monitored TINYINT NOT NULL DEFAULT 0",
     "ALTER TABLE channel_health_attempts ADD COLUMN reason_detail VARCHAR(200) NULL",
@@ -138,7 +139,7 @@ test("对账 schema 已具备列和索引时不重复执行 ALTER", async () => 
     columns: ["channel_status", "status_observed_at_ms", "status_changed_at_ms", "segment_id", "ratio_observed_at_ms", "ratio_source",
       "billing_policy", "scope_version", "billing_effective_from_ms", "history_from_ms", "rotation_start_ms", "rotation_end_ms", "archived_at_ms", "accounting_floor_ms", "bound_at_ms", "cost_coverage", "provider", "canonical_key", "source_binding",
       "key_name_history", "key_issue_code", "key_issue_since_ms", "key_issue_detail", "key_idle_since_ms", "key_idle_day", "key_idle_token_id", "identity_scheme", "expected_cost_usd", "gap_reason", "tokens", "basis", "yielded", "disabled_from_ms", "disabled_to_ms", "soon_since_ms", "alert_pushed_ms", "reason_detail", "monitored", "preview_hash"],
-    indexes: ["idx_reconciliation_snapshot_segment", "idx_reconciliation_rule_token", "idx_fixed_cost_days_date", "uk_gpua_preview"],
+    indexes: ["idx_reconciliation_snapshot_segment", "idx_reconciliation_rule_token", "idx_reconciliation_owner", "idx_fixed_cost_days_date", "uk_gpua_preview"],
   });
   await ensureSchema(pool);
   assert.equal(pool.calls.some((call) => call.sql.startsWith("ALTER TABLE")), false);

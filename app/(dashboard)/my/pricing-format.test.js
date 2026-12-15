@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  targetPrice,
   applyBatchDelta,
   applyFloorToDraft,
   applyPublicFollow,
@@ -39,6 +40,13 @@ const sampleGroup = {
     { userGroup: "vip_b", ratio: 0.65, priceCny: 1.3, diffFromPublicCny: -0.3, activeUsers: 1, totalUsers: 1, sampleUsers: ["bob"], belowCost: true },
   ],
 };
+
+test("毛利率建议使用最高参考成本并向上取整，不低于目标毛利率", () => {
+  assert.deepEqual(targetPrice(2.376, 20, 3), { price: 2.97, ratio: 0.99 });
+  const target = targetPrice(6.7057 * 0.33, 25, 7);
+  assert.ok(target.ratio * 7 * 0.75 >= 6.7057 * 0.33);
+  assert.equal(targetPrice(1, 100, 3), null);
+});
 
 test("改公开价按原差额跟调专属价，并按本次保底价夹紧", () => {
   const initial = initGroupDraft(sampleGroup);
