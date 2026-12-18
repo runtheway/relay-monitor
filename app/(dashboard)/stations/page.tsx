@@ -7,7 +7,7 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } fr
 import type { MouseEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { App, Button, Dropdown, Grid, Input, Modal, Popover, Select, Tooltip } from "antd";
+import { App, Button, Dropdown, Grid, Input, Modal, Select, Tooltip } from "antd";
 import type { MenuProps } from "antd";
 import { api, readWorkflowDestination, type StationListResponse, type StationRates } from "../../../lib/client";
 import { ProcurementTags } from "./procurement-fields";
@@ -171,25 +171,45 @@ function compareNumbers(a: number | null, b: number | null, dir: 1 | -1) {
   return dir * (a - b);
 }
 
-function StationRate({ label, unit, rate, error, children }: {
-  label: string; unit: "美元" | "USDT"; rate?: number; error?: string | null; children: React.ReactNode;
-}) {
-  return <Popover trigger="click" placement="bottom" content={<>
-    {children}
-    {error && <div role="alert">{error}{rate != null && "，当前显示上次报价"}</div>}
-  </>}>
-    <button type="button" className="jy-station-rate">
+function StationRateBar({ exchangeRate, exchangeError, spot, binance }: StationRates) {
+  const [active, setActive] = useState("");
+  const rates = [
+    {
+      label: "实时汇率", unit: "美元", rate: spot?.quote?.rate, error: spot?.failed && "更新失败，1 分钟后重试",
+      source: <a href={spot?.source} target="_blank" rel="noreferrer">中国银行现汇卖出价</a>,
+      info: "每分钟检查", time: spot?.quote && `北京时间 ${spot.quote.publishedAt}`,
+    },
+    {
+      label: "结算汇率", unit: "美元", rate: exchangeRate?.rate, error: exchangeError,
+      source: "外汇局公布的中间价", info: "美元站选择自动汇率时使用", time: exchangeRate?.day,
+    },
+    {
+      label: "币安卖出", unit: "USDT", rate: binance?.quote?.rate, error: binance?.failed && "更新失败，1 分钟后重试",
+      source: <a href="https://p2p.binance.com/zh-CN/trade/sell/USDT?fiat=CNY" target="_blank" rel="noreferrer">币安 C2C 卖出 USDT</a>,
+      info: "每分钟检查", time: binance?.quote && `上次读取 ${formatZonedDateTime(binance.quote.checkedAt, "Asia/Shanghai")}（北京时间）`,
+    },
+  ];
+  const detail = rates.find(({ label }) => label === active);
+  return <section className="jy-station-rates" aria-label="上游汇率">
+    {rates.map(({ label, unit, rate, error }) => <button key={label} type="button" className="jy-station-rate"
+      aria-expanded={active === label} onClick={() => setActive(active === label ? "" : label)}>
       <span>{label}{error ? <><Sym kind="warn" /><span className="sr-only">更新失败</span></> : <Icon name="info" />}</span>
       <strong>{rate != null ? `1 ${unit} = ${rate.toFixed(4)} 元` : error ? "暂无报价" : "读取中"}</strong>
-    </button>
-  </Popover>;
+    </button>)}
+    <Link href="/settings#exchange-rates" aria-label="汇率管理"><span>汇率</span>管理</Link>
+    {detail && <div className="jy-station-rate-detail jy-caption">
+      <span>{detail.source} · {detail.info}</span>
+      {detail.time && <span>{detail.time}</span>}
+      {detail.error && <span role="alert">{detail.error}{detail.rate != null && "，当前显示上次报价"}</span>}
+    </div>}
+  </section>;
 }
 
 export default function StationsPage() {
   const { message } = App.useApp();
   const compact = Grid.useBreakpoint().md === false;
 
-  const [{ exchangeRate: latestRate, exchangeError, spot, binance }, setRates] = useState<StationRates>({});
+  const [rates, setRates] = useState<StationRates>({});
   const [stations, setStations] = useState<any[]>([]);
   // 服务端返回列表的时刻：判断「数据旧了」的参照（staleAt）
   const [listAt, setListAt] = useState<number | null>(null);
@@ -1172,21 +1192,7 @@ export default function StationsPage() {
           <Button size="small" loading={loadingMeta} onClick={() => { loadMeta().catch(() => {}); }}>{REFRESH}</Button>
         </div>
       ) : null}
-      <section className="jy-station-rates" aria-label="上游汇率">
-        <StationRate label="实时汇率" unit="美元" rate={spot?.quote?.rate} error={spot?.failed ? "更新失败，1 分钟后重试" : null}>
-          <div className="jy-caption"><a href={spot?.source} target="_blank" rel="noreferrer">中国银行现汇卖出价</a> · 每分钟检查</div>
-          {spot?.quote && <div className="jy-caption">北京时间 {spot.quote.publishedAt}</div>}
-        </StationRate>
-        <StationRate label="结算汇率" unit="美元" rate={latestRate?.rate} error={exchangeError}>
-          <div className="jy-caption">外汇局公布的中间价{latestRate && ` · ${latestRate.day}`}</div>
-          <div className="jy-caption">美元站选择自动汇率时使用</div>
-        </StationRate>
-        <StationRate label="币安卖出" unit="USDT" rate={binance?.quote?.rate} error={binance?.failed ? "更新失败，1 分钟后重试" : null}>
-          <div className="jy-caption"><a href="https://p2p.binance.com/zh-CN/trade/sell/USDT?fiat=CNY" target="_blank" rel="noreferrer">币安 C2C 卖出 USDT</a> · 每分钟检查</div>
-          {binance?.quote && <div className="jy-caption">上次读取 {formatZonedDateTime(binance.quote.checkedAt, "Asia/Shanghai")}（北京时间）</div>}
-        </StationRate>
-        <Link href="/settings#exchange-rates" aria-label="汇率管理"><span>汇率</span>管理</Link>
-      </section>
+      <StationRateBar {...rates} />
       {accounts.top}
 
       <div>
@@ -1344,7 +1350,7 @@ export default function StationsPage() {
 
       <TrendModal station={trendCur} onClose={() => setTrendStation(null)} settings={settings} rules={rules} tz={tz} />
 
-      <StationDrawer ref={drawerRef} types={types} tz={tz} latest={latestRate} channels={channelOptions.options?.ok ? channelOptions.options.channels : []} onSaved={onSaved} onOpenChange={setEditorOpen} />
+      <StationDrawer ref={drawerRef} types={types} tz={tz} latest={rates.exchangeRate} channels={channelOptions.options?.ok ? channelOptions.options.channels : []} onSaved={onSaved} onOpenChange={setEditorOpen} />
       <ChannelsDrawer upstream={channelsOf} channels={channelOptions.options?.ok ? channelOptions.options.channels : []} purchaseRate={rateSnapshotOf(stations.find((station) => station.id === channelsOf?.id)).cnyPerUsd} tz={tz} onClose={() => { setChannelsOf(null); setBinding(false); setUnbinding(null); setSwapping(null); }}
         onBind={() => setBinding(true)} onUnbind={setUnbinding} onSwap={setSwapping} />
       {ownStation ? <>

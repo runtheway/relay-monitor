@@ -258,7 +258,8 @@ table.jy-data.jy-stations-table td { padding-block: 14px; line-height: 22px; fon
 .jy-station-rate .jy-icon { width: 13px; height: 13px; color: var(--jy-ink-3); }
 .jy-station-rate .jy-sym { color: var(--jy-warn); }
 .jy-station-rate strong { color: var(--jy-ink); font-weight: 600; }
-.jy-station-rate:hover > span, .jy-station-rate:hover .jy-icon { color: var(--jy-cobalt); }
+.jy-station-rate:is(:hover, [aria-expanded=true]) > span, .jy-station-rate:is(:hover, [aria-expanded=true]) .jy-icon { color: var(--jy-cobalt); }
+.jy-station-rate-detail { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 2px 16px; padding: 6px 0 3px; border-top: 1px solid var(--jy-rule); }
 @container (max-width: 770px) {
   .jy-station-rate { flex-direction: column; align-items: flex-start; gap: 2px; padding-block: 3px; }
   .jy-station-rate + .jy-station-rate::before { display: none; }

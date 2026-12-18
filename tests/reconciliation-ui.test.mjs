@@ -1360,8 +1360,13 @@ test("上游列表：默认 1:1 只显示余额，手机和电脑不重复提示
   await rates.getByRole("button", { name: /实时汇率/ }).click();
   await mobile.getByText("中国银行现汇卖出价").waitFor();
   await rates.getByRole("button", { name: /币安卖出/ }).click();
-  await mobile.getByRole("link", { name: "币安 C2C 卖出 USDT" }).waitFor();
-  await rates.getByRole("button", { name: /币安卖出/ }).click();
+  await rates.getByRole("link", { name: "币安 C2C 卖出 USDT" }).waitFor();
+  assert.equal(await rates.getByText("中国银行现汇卖出价").count(), 0);
+  const settlement = rates.getByRole("button", { name: /结算汇率/ });
+  await settlement.click();
+  await rates.getByText(/外汇局公布的中间价/).waitFor();
+  await settlement.click();
+  assert.equal(await rates.getByRole("button", { expanded: true }).count(), 0);
   await card("Unset 上游").getByText("币种未设置").waitFor();
   await card("Unset 上游").getByText(formatMoney(12.3), { exact: true }).waitFor();
   assert.equal(await mobile.locator('.jy-stations-m').getByText(/没设置汇率/).count(), 0);
