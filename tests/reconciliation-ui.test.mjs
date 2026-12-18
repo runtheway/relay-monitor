@@ -1356,7 +1356,12 @@ test("上游列表：默认 1:1 只显示余额，手机和电脑不重复提示
     throw new Error("unexpected API: " + path);
   }, { width: 390, height: 844 }, false, (route) => fulfill(route, { accounts: [], unverifiedResources: [], channels: [], actions: [], generatedAt: new Date(now).toISOString() }), "/stations");
   const card = (name) => mobile.locator(".jy-stations-m li", { hasText: name }).first();
-  await mobile.getByRole("region", { name: "美元兑人民币" }).getByText("中国银行现汇卖出价").waitFor();
+  const rates = mobile.getByRole("region", { name: "上游汇率" });
+  await rates.getByRole("button", { name: /实时汇率/ }).click();
+  await mobile.getByText("中国银行现汇卖出价").waitFor();
+  await rates.getByRole("button", { name: /币安卖出/ }).click();
+  await mobile.getByRole("link", { name: "币安 C2C 卖出 USDT" }).waitFor();
+  await rates.getByRole("button", { name: /币安卖出/ }).click();
   await card("Unset 上游").getByText("币种未设置").waitFor();
   await card("Unset 上游").getByText(formatMoney(12.3), { exact: true }).waitFor();
   assert.equal(await mobile.locator('.jy-stations-m').getByText(/没设置汇率/).count(), 0);

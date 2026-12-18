@@ -83,6 +83,7 @@ const ALLOWED_ENGLISH = /New API|Sub2API|「API 密钥」|Key|ID|Token|UTC 时�
 // lib/notify.js 是通知方式的类型名和填写项：§3.7 让它们照对方后台的原名写（类型名里的品牌、Webhook 地址、ntfy 令牌、Resend Key、
 // SMTP 服务器的例子、请求头的 JSON 格式），只在这个文件放行，别处照样卡
 const ENGLISH_ALLOWED_IN = Object.freeze({
+  "app/(dashboard)/stations/page.tsx": /\bUSDT\b|币安 C2C/g,
   "lib/notify.js": /Telegram|Server酱|Resend|SMTP|smtp\.gmail\.com|Webhook|ntfy|JSON 格式|re_ 开头/g,
   // 新式访问令牌「作废」那句说明里的 nap_ 开头（用语规范 §5.2）
   "lib/reconciliation-contract.js": /nap_ 开头/g,

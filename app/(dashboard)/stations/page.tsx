@@ -7,7 +7,7 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } fr
 import type { MouseEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { App, Button, Dropdown, Grid, Input, Modal, Select, Tooltip } from "antd";
+import { App, Button, Dropdown, Grid, Input, Modal, Popover, Select, Tooltip } from "antd";
 import type { MenuProps } from "antd";
 import { api, readWorkflowDestination, type StationListResponse, type StationRates } from "../../../lib/client";
 import { ProcurementTags } from "./procurement-fields";
@@ -15,7 +15,7 @@ import { keepOrder } from "../../../lib/keep-order.js";
 import { OWN_LOAD } from "../../../lib/own-load.js";
 import { orderUpstreams } from "../../../lib/upstream-order.js";
 import { actionsByStation, buildOverviewActions, burnText, etaWindowDays, stationDisplayName } from "../../../lib/overview-actions";
-import { basisText, EMPTY, formatAsOf, formatAsOfTime, formatCompact, formatMoney, LOADING_TEXT, NO_SPEND_TEXT, NO_UPSTREAM_TEXT, OWN_STATION_LABEL } from "../../../lib/format";
+import { basisText, EMPTY, formatAsOf, formatAsOfTime, formatCompact, formatMoney, formatZonedDateTime, LOADING_TEXT, NO_SPEND_TEXT, NO_UPSTREAM_TEXT, OWN_STATION_LABEL } from "../../../lib/format";
 import { DEFAULT_BUSINESS_TIME_ZONE } from "../../../lib/business-time";
 import { rateSnapshotOf, reportedBalanceOf } from "../../../lib/profit";
 import { NAV_LABELS, STATION_TABS } from "../../../lib/brand";
@@ -171,11 +171,25 @@ function compareNumbers(a: number | null, b: number | null, dir: 1 | -1) {
   return dir * (a - b);
 }
 
+function StationRate({ label, unit, rate, error, children }: {
+  label: string; unit: "美元" | "USDT"; rate?: number; error?: string | null; children: React.ReactNode;
+}) {
+  return <Popover trigger="click" placement="bottom" content={<>
+    {children}
+    {error && <div role="alert">{error}{rate != null && "，当前显示上次报价"}</div>}
+  </>}>
+    <button type="button" className="jy-station-rate">
+      <span>{label}{error ? <><Sym kind="warn" /><span className="sr-only">更新失败</span></> : <Icon name="info" />}</span>
+      <strong>{rate != null ? `1 ${unit} = ${rate.toFixed(4)} 元` : error ? "暂无报价" : "读取中"}</strong>
+    </button>
+  </Popover>;
+}
+
 export default function StationsPage() {
   const { message } = App.useApp();
   const compact = Grid.useBreakpoint().md === false;
 
-  const [{ exchangeRate: latestRate, exchangeError, spot }, setRates] = useState<StationRates>({});
+  const [{ exchangeRate: latestRate, exchangeError, spot, binance }, setRates] = useState<StationRates>({});
   const [stations, setStations] = useState<any[]>([]);
   // 服务端返回列表的时刻：判断「数据旧了」的参照（staleAt）
   const [listAt, setListAt] = useState<number | null>(null);
@@ -274,7 +288,7 @@ export default function StationsPage() {
     try {
       const r: StationListResponse = await api("/api/stations?includeUnmonitored=true&includeArchived=true");
       setStations(r.stations);
-      setRates({ exchangeRate: r.exchangeRate, exchangeError: r.exchangeError, spot: r.spot });
+      setRates({ exchangeRate: r.exchangeRate, exchangeError: r.exchangeError, spot: r.spot, binance: r.binance });
       setListAt(Date.parse(r.generatedAt || "") || null);
       setTestedIds({});
       setSettings(r.settings);
@@ -1158,19 +1172,20 @@ export default function StationsPage() {
           <Button size="small" loading={loadingMeta} onClick={() => { loadMeta().catch(() => {}); }}>{REFRESH}</Button>
         </div>
       ) : null}
-      <section className="jy-station-rates" aria-label="美元兑人民币">
-        <div>
-          <div>{spot?.failed ? "最近牌价" : "实时汇率"}　<strong>{spot?.quote ? `1 美元 = ${spot.quote.rate.toFixed(4)} 元` : spot?.failed ? "暂无报价" : "读取中"}</strong></div>
+      <section className="jy-station-rates" aria-label="上游汇率">
+        <StationRate label="实时汇率" unit="美元" rate={spot?.quote?.rate} error={spot?.failed ? "更新失败，1 分钟后重试" : null}>
           <div className="jy-caption"><a href={spot?.source} target="_blank" rel="noreferrer">中国银行现汇卖出价</a> · 每分钟检查</div>
           {spot?.quote && <div className="jy-caption">北京时间 {spot.quote.publishedAt}</div>}
-          {spot?.failed && <div className="jy-caption">更新失败，1 分钟后重试</div>}
-        </div>
-        <div>
-          <div>结算汇率　<strong>{latestRate ? `1 美元 = ${latestRate.rate.toFixed(4)} 元` : "等待美元汇率"}</strong></div>
+        </StationRate>
+        <StationRate label="结算汇率" unit="美元" rate={latestRate?.rate} error={exchangeError}>
           <div className="jy-caption">外汇局公布的中间价{latestRate && ` · ${latestRate.day}`}</div>
-          <div className="jy-caption">{exchangeError || "美元站选择自动汇率时使用"}</div>
-        </div>
-        <Link href="/settings#exchange-rates">汇率管理</Link>
+          <div className="jy-caption">美元站选择自动汇率时使用</div>
+        </StationRate>
+        <StationRate label="币安卖出" unit="USDT" rate={binance?.quote?.rate} error={binance?.failed ? "更新失败，1 分钟后重试" : null}>
+          <div className="jy-caption"><a href="https://p2p.binance.com/zh-CN/trade/sell/USDT?fiat=CNY" target="_blank" rel="noreferrer">币安 C2C 卖出 USDT</a> · 每分钟检查</div>
+          {binance?.quote && <div className="jy-caption">上次读取 {formatZonedDateTime(binance.quote.checkedAt, "Asia/Shanghai")}（北京时间）</div>}
+        </StationRate>
+        <Link href="/settings#exchange-rates" aria-label="汇率管理"><span>汇率</span>管理</Link>
       </section>
       {accounts.top}
 

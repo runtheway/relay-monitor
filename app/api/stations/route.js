@@ -23,6 +23,7 @@ export const GET = withAuth(async (request, rt) => {
     settings: rt.store.settings,
     exchangeRate: rt.store.exchangeRates?.[0] ?? null,
     spot: rt.exchange?.spot,
+    binance: rt.exchange?.binance,
     exchangeError: rt.exchange?.status().error,
     // 有几组上游是同一个账号、能不能合：上游列表顶上的提示用（读不到是 null）
     merge: await cachedMergeCounts(rt),

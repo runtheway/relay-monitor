@@ -6,6 +6,14 @@ const zone = "Asia/Shanghai";
 const source = "https://www.safe.gov.cn/AppStructured/hlw/RMBQuery.do";
 
 const spotSource = "https://www.bankofchina.com/sourcedb/whpj/";
+const binanceSource = "https://www.binance.com/bapi/c2c/v1/public/c2c/agent/quote-price?fiat=CNY&asset=USDT&tradeType=SELL";
+
+export function readBinancePrice(body) {
+  const data = body?.data;
+  if (body?.success !== true || data?.asset !== "USDT" || data.fiat !== "CNY" || !Number.isFinite(data.price) || data.price <= 0)
+    throw new Error("没有读到币安的人民币报价");
+  return data.price;
+}
 
 export function readSpotRate(html) {
   const table = parse(html).querySelector("#priceTable");
@@ -86,22 +94,30 @@ export async function startExchangeRates(rt) {
     pending ??= update().finally(() => { pending = null; });
     return pending;
   };
-  let spot = { source: spotSource, quote: null, failed: false };
-  const updateSpot = async () => {
+  const spot = { source: spotSource, quote: null, failed: false };
+  const binance = { quote: null, failed: false };
+  const updateQuote = async (state, url, name, read) => {
     try {
-      const response = await fetch(spotSource, { cache: "no-store", signal: AbortSignal.timeout(15000) });
-      if (!response.ok) throw new Error(`中国银行返回 ${response.status}`);
-      spot = { source: spotSource, quote: readSpotRate(await response.text()), failed: false };
+      const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(15000) });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      state.quote = await read(response);
+      state.failed = false;
     } catch (cause) {
-      if (!spot.failed) console.warn("美元现汇卖出价读取失败", cause.message);
-      spot.failed = true;
+      if (!state.failed) console.warn(`${name}读取失败`, cause.message);
+      state.failed = true;
     }
   };
-  void updateSpot();
-  const spotTimer = setInterval(updateSpot, 60000);
+  const updateQuotes = () => {
+    void updateQuote(spot, spotSource, "美元现汇卖出价", async response => readSpotRate(await response.text()));
+    void updateQuote(binance, binanceSource, "币安卖出价", async response => ({
+      rate: readBinancePrice(await response.json()), checkedAt: Date.now(),
+    }));
+  };
+  updateQuotes();
+  const spotTimer = setInterval(updateQuotes, 60000);
   spotTimer.unref();
   rt.exchange = {
-    status, refresh, ready: refresh(), get spot() { return spot; },
+    status, refresh, ready: refresh(), spot, binance,
     stop() { clearTimeout(timer); clearInterval(spotTimer); },
   };
 }

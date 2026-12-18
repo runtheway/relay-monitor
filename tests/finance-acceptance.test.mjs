@@ -10,7 +10,7 @@ import { RECONCILIATION_CALCULATION_VERSION } from "../lib/reconciliation-contra
 import { stitchChannelRevenue } from "../lib/reconciliation-stitch.js";
 import { calculationFromAmounts } from "../lib/reconciliation-accounting.js";
 import { readProcurement, purchaseQuote } from "../lib/procurement.js";
-import { nextRateCheck, readExchangeTable, readSpotRate } from "../server/exchange-rates.js";
+import { nextRateCheck, readBinancePrice, readExchangeTable, readSpotRate } from "../server/exchange-rates.js";
 import { computeProfit } from "../server/own-helpers.js";
 import { financialSummaryFixture } from "../server/test-support/financial-summary-fixture.js";
 
@@ -63,6 +63,14 @@ test("美元站与人民币站统一按实扣算成本，缺少当天以前的�
   assert.equal(purchaseQuote(purchases, "2026-11-26", rates).cnyPerUnit, null);
   assert.equal(purchaseQuote(purchases, "2026-11-27", rates).cnyPerUnit, 7);
   assert.equal(purchaseQuote(purchases, day, rates).cnyPerUnit, 6.6);
+});
+
+test("币安每枚 USDT 的人民币报价直接按元读取，拒绝币种不符、空报价和失败响应", () => {
+  const data = { asset: "USDT", assetScale: 2, fiat: "CNY", fiatSymbol: "￥", fiatScale: 2, price: 6.65, priceScale: 2 };
+  assert.equal(readBinancePrice({ success: true, data }), 6.65);
+  assert.throws(() => readBinancePrice({ success: false, data }));
+  for (const patch of [{ asset: "USD" }, { fiat: "USD" }, { price: 0 }, { price: null }])
+    assert.throws(() => readBinancePrice({ success: true, data: { ...data, ...patch } }));
 });
 
 test("中行挂牌价取每百美元的现汇卖出价并保留公布时间", () => {

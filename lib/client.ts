@@ -279,5 +279,6 @@ export type StationRates = {
   exchangeRate?: DailyRate | null;
   exchangeError?: string | null;
   spot?: { source: string; quote: { rate: number; publishedAt: string } | null; failed: boolean };
+  binance?: { quote: { rate: number; checkedAt: number } | null; failed: boolean };
 };
 export type StationListResponse = StationRates & { stations: any[]; settings: Record<string, any>; asOf?: number | null; tz?: string; generatedAt?: string; ownStationConflict?: { code: "OWN_STATION_ALREADY_EXISTS"; stationIds: string[] }; merge?: { mergeable: number; blocked: number; accounts: number; upstreams: number; records?: number } | null };
