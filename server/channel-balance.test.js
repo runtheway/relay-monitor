@@ -28,7 +28,7 @@ import { ensureSchema } from "../db/pool.js";
 import { accumulateBuckets, bucketKeyOf, OWN_CHANNEL_TEST_TOKEN_NAMES } from "../lib/own-log-bucket.js";
 import { balanceEvidence, parseBalanceResponse, queryAccountIdentity, queryNewApiKeyLogPage, queryNewApiStatus, queryOwnChannels, queryOwnChannelRevenue, queryOwnLogWindow, readBalanceEvidence, readOwnChannelById, singleKeyChannel, updateOwnChannelStatus, validBalanceTokenPage, verifyBalanceAdmin } from "../lib/providers.js";
 import { ChannelHealthStore, channelHealthSourceId, signedGrants } from "./channel-health-store.js";
-import { stopDigest, frozenConfiguration, withCurrentCoverage, sameChannelStop, actionRecord, allowsCoverage, beginBalanceObservation, currentBalanceObservation, balanceProbes, balanceTestModels, balanceWriteEpoch, drainPlan } from "./channel-health-actions.js";
+import { stopDigest, frozenConfiguration, withChannelHealthActionLock, withCurrentCoverage, sameChannelStop, actionRecord, allowsCoverage, beginBalanceObservation, currentBalanceObservation, balanceProbes, balanceTestModels, balanceWriteEpoch, drainPlan } from "./channel-health-actions.js";
 import { channelSummary } from "./channel-health-view.js";
 import { balanceFingerprint, balancePool, balanceSlot, readBalanceChannels, readBalanceDirectory, validBalanceSnapshot } from "./key-agent-identify.js";
 import { createChannelHealth } from "./channel-health.js";
@@ -602,7 +602,7 @@ async function nativeStop(t, f, balance, timeout) {
   if (balance) {
     if (!(await state())?.grant) await store.importGrants(f.raw, f.approval);
     const saved = await state();
-    await store.configure(sourceId, c.id, saved.balanceVersion, true, true, dutyOperator, false, input.catalogueHash);
+    await store.configure(sourceId, c.id, saved.balanceVersion, true, true, dutyOperator, input.catalogueHash);
   }
   const item = { channelId: c.id, name: c.name, fromStatus: 1, toStatus: 2, revision: c.revision, configHash: c.configHash,
     state: "sending", requiredModels: [c.testModel], ...(balance && { source: "balance", planId: randomUUID(),
@@ -694,18 +694,7 @@ test("终验 普通健康超时由当前管理会话结案，无签核也能释�
   assert.equal((await f.store.getAction(f.ctx.sourceId, input.actionId)).status, "resolved");
 });
 
-test("终验 余额治理拒绝未签核值班人，结案重算缺口并在锁外通知，迟到保存保留结案", async t => {
-  const f = await regressionSource(t, 1);
-  const { rt, store, ctx, request } = f;
-  const input = await nativeStop(t, f, true, true);
-  const stale = await store.getAction(ctx.sourceId, input.actionId);
-  assert.equal(stale.items[0].state, "unconfirmed");
-  const denied = await request("execute", null, { ...input, dutyOperator: randomUUID() }, 403);
-  assert.equal(denied.code, "BALANCE_DUTY_DENIED");
-  assert.equal((await f.state()).actionId, stale.id);
-  assert.equal((await f.actions.read(ctx, 3)).name, "gov79-3");
-  assert.ok((await updateOwnChannelStatus(ctx.station, 3, 2)).changed);
-  t.after(() => updateOwnChannelStatus(ctx.station, 3, 1));
+async function withNotices({ rt, ctx }, run) {
   const notices = [];
   const receiver = createServer(async (req, res) => {
     const locked = rt._channelHealthActionLocks.has(ctx.station.id);
@@ -717,6 +706,26 @@ test("终验 余额治理拒绝未签核值班人，结案重算缺口并在锁�
   await once(receiver, "listening");
   const webhook = await rt.store.addChannel({ type: "webhook", config: { url: "http://127.0.0.1:" + receiver.address().port } });
   try {
+    await run(notices);
+  } finally {
+    receiver.close();
+    await rt.store.removeChannel(webhook.id);
+  }
+}
+
+test("终验 余额治理拒绝未签核值班人，结案重算缺口并在锁外通知，迟到保存保留结案", async t => {
+  const f = await regressionSource(t, 1);
+  const { store, ctx, request } = f;
+  const input = await nativeStop(t, f, true, true);
+  const stale = await store.getAction(ctx.sourceId, input.actionId);
+  assert.equal(stale.items[0].state, "unconfirmed");
+  const denied = await request("execute", null, { ...input, dutyOperator: randomUUID() }, 403);
+  assert.equal(denied.code, "BALANCE_DUTY_DENIED");
+  assert.equal((await f.state()).actionId, stale.id);
+  assert.equal((await f.actions.read(ctx, 3)).name, "gov79-3");
+  assert.ok((await updateOwnChannelStatus(ctx.station, 3, 2)).changed);
+  t.after(() => updateOwnChannelStatus(ctx.station, 3, 1));
+  await withNotices(f, async notices => {
     const conflict = await request("execute", null, { ...input, observedStatus: 1 }, 409);
     assert.equal(conflict.code, "CHANNEL_STATUS_CHANGED");
     assert.equal((await f.state()).actionId, stale.id);
@@ -732,10 +741,7 @@ test("终验 余额治理拒绝未签核值班人，结案重算缺口并在锁�
     assert.match(notices[0].body, /实际.*无备用.*已停用/);
     assert.ok(notices[0].body.includes(stale.items[0].planId));
     assert.ok(!(await f.state()).actionId && (await f.state()).grant.invalidated);
-  } finally {
-    receiver.close();
-    await rt.store.removeChannel(webhook.id);
-  }
+  });
 });
 
 test("终验 详情读状态后并发提交停用引用，缺记录及代次不符均阻断", async t => {
@@ -949,7 +955,7 @@ for (const [id, field, expected] of [[13, "代次", "BALANCE_VERSION_CONFLICT"],
       const row = await store.getAction(ctx.sourceId, saved.actionId);
       assert.equal(row.items[0].state, "sending");
       if (field === "代次") {
-        await store.configure(ctx.sourceId, id, saved.balanceVersion, false, false, "system", true);
+        await store.invalidate(ctx.sourceId, id, saved.grant.approvalRef);
       } else {
         const locked = rt._channelHealthActionLocks.get(ctx.station.id);
         invalidation = f.actions.invalidate(ctx, id, saved);
@@ -1036,6 +1042,118 @@ for (const [id, rejected] of [[11, false], [12, true]]) {
       enable?.();
       if (changed && !reverted) change({});
     }
+  });
+}
+
+async function changeFirstBinding(t, { actions, ctx }) {
+  const first = await actions.read(ctx, 1), other = await actions.read(ctx, 3);
+  assert.equal(first.name, "gov79-1");
+  assert.notEqual(first.baseUrl, other.baseUrl);
+  const change = nativeConfig(ctx, first);
+  change({ base_url: other.baseUrl });
+  t.after(() => change({}));
+}
+
+test("终验 其他渠道归属失败时，结案锁内独立回读目标，冲突保留占用且不告警", async t => {
+  const f = await regressionSource(t, 15);
+  const { rt, ctx, store, request } = f;
+  const input = await nativeStop(t, f, true, true);
+  const prior = await store.getAction(ctx.sourceId, input.actionId);
+  await changeFirstBinding(t, f);
+  const directory = readBalanceDirectory(rt, ctx, f.input.pool,
+    (_, c) => ({ ...c, revision: ctx.channels.get(c.id).revision }), [15]);
+  await assert.rejects(directory, { code: "SOURCE_BINDING_UNCONFIRMED", changedIds: [1] });
+  let lockedReads = 0;
+  onHeaders(t, ({ request }) => {
+    if (request.origin === ctx.station.baseUrl && request.path === "/api/channel/15"
+        && rt._channelHealthActionLocks.has(ctx.station.id)) lockedReads++;
+  });
+  await withNotices(f, async notices => {
+    for (const [status, observedStatus] of [[2, 1], [2, 3], [1, 2]]) {
+      if (status === 1) assert.ok((await updateOwnChannelStatus(ctx.station, 15, 1)).changed);
+      const conflict = await request("execute", null, { ...input, observedStatus }, 409);
+      assert.equal(conflict.code, "CHANNEL_STATUS_CHANGED");
+      assert.equal((await f.state()).actionId, prior.id);
+      assert.deepEqual(await store.getAction(ctx.sourceId, prior.id), prior);
+      assert.equal(notices.length, 0);
+      t.diagnostic(`#15 ${prior.id} 回读 ${status}，提交 ${observedStatus} 返回 409 ${conflict.code}，保留占用，通知 0`);
+    }
+    assert.ok((await updateOwnChannelStatus(ctx.station, 15, 2)).changed);
+    const { action } = await request("execute", null, input);
+    assert.equal(lockedReads, 4);
+    assert.deepEqual(action.items[0].actualGaps, f.input.combinations.map(pair => ({ ...pair, level: "unknown" })));
+    assert.deepEqual(notices.map(n => n.locked), [false]);
+  });
+});
+
+for (const [id, failure, patch] of [[16, "状态", { test_model: "gpt-4o" }], [17, "归属", { auto_ban: 1 }]]) {
+  test(`终验 前序渠道${failure}异常，首轮前已变化且两轮一致的目标配置仍须撤权`, async t => {
+    const f = await regressionSource(t, id);
+    const { ctx, rt, input } = f;
+    await nativeStop(t, f, true, false);
+    const prior = await f.state(), change = nativeConfig(ctx, f.channel);
+    const upstream = rt.store.get(input.upstreamStationId);
+    if (failure === "归属") await changeFirstBinding(t, f);
+    let reads = 0;
+    onHeaders(t, ({ request }) => {
+      if (request.origin === ctx.station.baseUrl && request.path === "/api/channel/" + id) reads++;
+      if (failure === "状态" && request.origin === ctx.station.keyAgentUrl) {
+        nativeRequest(ctx, "POST", "channel/1/status", { status: 2 });
+      }
+    });
+    change(patch);
+    try {
+      const observation = beginBalanceObservation(rt, upstream, Date.now());
+      const amount = await readBalanceEvidence(upstream);
+      await assert.rejects(rt.channelHealth.balanceSaved(observation, amount),
+        { code: "SOURCE_BINDING_UNCONFIRMED", changedIds: failure === "归属" ? [1] : undefined });
+      assert.equal(reads, 2);
+    } finally {
+      change({});
+      if (failure === "状态") await updateOwnChannelStatus(ctx.station, 1, 1);
+    }
+    assert.equal((await checkInvalidated(t, f, prior)).actionId, null);
+  });
+}
+
+for (const [id, renew] of [[18, false], [19, true]]) {
+  test(`终验 人工关闭先增代，排队的系统撤权${renew ? "保留新签核" : "作废同一签核"}`, async t => {
+    const f = await regressionSource(t, id);
+    const { actions, ctx, store, rt } = f;
+    const stop = await nativeStop(t, f, true, false);
+    const prior = await f.state(), change = nativeConfig(ctx, f.channel);
+    const reference = renew ? randomUUID() : prior.grant.approvalRef;
+    let pending, closed;
+    await withChannelHealthActionLock(rt, ctx.station.id, async () => {
+      const lock = rt._channelHealthActionLocks.get(ctx.station.id);
+      change({ auto_ban: 1 });
+      try {
+        pending = assert.rejects(actions.restoreProbe(ctx, id, stop.actionId), { code: "CHANNEL_CONFIG_CHANGED" });
+        await until("系统撤权排队", () => rt._channelHealthActionLocks.get(ctx.station.id) !== lock, 5000, 10);
+      } finally {
+        change({});
+      }
+      closed = await store.configure(ctx.sourceId, id, prior.balanceVersion, false, false, f.dutyOperator);
+      assert.equal(closed.balanceVersion, String(BigInt(prior.balanceVersion) + 1n));
+      if (renew) await store.importGrants(f.raw, { ...f.approval, reference,
+        channels: [{ ...f.input, expectedVersion: closed.balanceVersion }] });
+    });
+    await pending;
+    const saved = await f.state(), { grant } = saved;
+    assert.equal(saved.balanceVersion, String(BigInt(closed.balanceVersion) + 1n));
+    assert.deepEqual([grant.approvalRef, !!grant.invalidated, grant.enabled, grant.allowLastRoute, saved.actionId],
+      [reference, !renew, false, false, null]);
+    assert.ok((await updateOwnChannelStatus(ctx.station, id, 1)).changed);
+    const channel = await actions.read(ctx, id);
+    const { items: [item] } = await store.getAction(ctx.sourceId, stop.actionId);
+    assert.equal(channel.status, 1);
+    assert.ok(frozenConfiguration(channel, saved, item));
+    const enable = store.configure(ctx.sourceId, id, saved.balanceVersion, true, false, f.dutyOperator, f.input.catalogueHash);
+    if (renew) assert.equal((await enable).balanceEnabled, true);
+    else await assert.rejects(enable, { status: 403, code: "BALANCE_APPROVAL_REQUIRED" });
+    const current = await f.state();
+    assert.equal(current.grant.enabled, renew);
+    t.diagnostic(`#${id} 代次 ${prior.balanceVersion}→${closed.balanceVersion}→${saved.balanceVersion}，改回后开启 ${current.grant.enabled}`);
   });
 }
 

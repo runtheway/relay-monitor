@@ -187,7 +187,17 @@ export class ChannelHealthStore {
     });
   }
 
-  async configure(sourceId, id, version, enabled, allowLastRoute, actor, invalidated = false, catalogueHash = null) {
+  async invalidate(sourceId, id, approvalRef) {
+    return this.transaction(async (conn) => {
+      const saved = await lockedState(conn, sourceId, id);
+      const grant = saved.grant;
+      if (!grant || grant.approvalRef !== approvalRef || grant.invalidated) return;
+      return changeGrant(conn, sourceId, id, saved, { ...grant, enabled: false, allowLastRoute: false,
+        invalidated: true, actor: "system", updatedAtMs: Date.now() });
+    });
+  }
+
+  async configure(sourceId, id, version, enabled, allowLastRoute, actor, catalogueHash) {
     return this.transaction(async (conn) => {
       const saved = await lockedState(conn, sourceId, id);
       if (saved.balanceVersion !== version) throw balanceError("BALANCE_VERSION_CONFLICT");
@@ -196,7 +206,7 @@ export class ChannelHealthStore {
       if (!grant || enabled && (!approved(grant) || !grant.models
           || allowLastRoute && !grant.combinations.length)) throw balanceError("BALANCE_APPROVAL_REQUIRED", 403);
       return changeGrant(conn, sourceId, id, saved, { ...grant, enabled, allowLastRoute,
-        invalidated: !!grant.invalidated || invalidated, catalogueHash: catalogueHash ?? grant.catalogueHash, actor, updatedAtMs: Date.now() });
+        invalidated: !!grant.invalidated, catalogueHash: catalogueHash ?? grant.catalogueHash, actor, updatedAtMs: Date.now() });
     });
   }
 

@@ -81,6 +81,10 @@ function configuration(channel, saved, models) {
     saved.testModels, effectiveTestModels(channel, saved).effectiveModels, saved.grant.models, models]);
 }
 
+function matchesGrantConfig(channel, saved) {
+  return channel?.singleKey && configuration(channel, saved, []) === saved.grant.configHash;
+}
+
 export function frozenConfiguration(channel, saved, item) {
   return channel.singleKey && channel.revision === item.revision && saved?.grant?.models
     && configuration(channel, saved, item.requiredModels) === item.balanceConfig;
@@ -324,7 +328,7 @@ export function createChannelHealthActions(rt, {
 
   async function invalidateLocked(ctx, id, saved) {
     if (saved?.grant && !saved.grant.invalidated) {
-      await store.configure(ctx.sourceId, id, saved.balanceVersion, false, false, "system", true);
+      await store.invalidate(ctx.sourceId, id, saved.grant.approvalRef);
     }
   }
 
@@ -350,10 +354,16 @@ export function createChannelHealthActions(rt, {
   }
 
   async function directory(ctx, pool, targetIds) {
-    const facts = await readBalanceDirectory(rt, ctx, pool, liveChannel, targetIds).catch(async (error) => {
-      if (error.changedIds?.length) {
+    const observed = [];
+    const facts = await readBalanceDirectory(rt, ctx, pool, liveChannel, targetIds, observed).catch(async (error) => {
+      if (observed.length || error.changedIds?.length) {
         const states = await store.states(ctx.sourceId);
-        await Promise.all(error.changedIds.map(id => {
+        const changed = new Set(error.changedIds);
+        for (const channel of observed) {
+          const saved = states.get(channel.id);
+          if (saved?.grant?.models && !matchesGrantConfig(channel, saved)) changed.add(channel.id);
+        }
+        await Promise.all([...changed].map(id => {
           const saved = states.get(id);
           if (saved?.grant?.pool === pool) return invalidate(ctx, id, saved);
         }));
@@ -375,8 +385,8 @@ export function createChannelHealthActions(rt, {
       const g = saved.grant;
       if (g?.pool !== pool || !g.models || g.invalidated) continue;
       const channel = facts.channels.get(id), domain = facts.domains.get(id);
-      if (!channel || !channel.singleKey || g.bindingHash !== domain?.bindingHash || !facts.members.includes(id)
-          || configuration(channel, saved, []) !== g.configHash || balancePool(rt.store.get(g.upstreamStationId)) !== pool) {
+      if (!matchesGrantConfig(channel, saved) || g.bindingHash !== domain?.bindingHash || !facts.members.includes(id)
+          || balancePool(rt.store.get(g.upstreamStationId)) !== pool) {
         changes.push(invalidate(ctx, id, saved));
       }
     }
@@ -410,7 +420,7 @@ export function createChannelHealthActions(rt, {
     }
     return withChannelHealthActionLock(rt, ctx.station.id, () => {
       if (balanceEnabled) ensureOwner(ctx, epoch, facts, evidence);
-      return store.configure(ctx.sourceId, id, expectedVersion, balanceEnabled, allowLastRoute, actor, false, liveHash);
+      return store.configure(ctx.sourceId, id, expectedVersion, balanceEnabled, allowLastRoute, actor, liveHash);
     }, balanceEnabled);
   }
 
@@ -436,12 +446,13 @@ export function createChannelHealthActions(rt, {
     const version = statusVersion(rt, ctx.station.id);
     const facts = item.source === "balance" && ctx.catalogue
       ? await directory(ctx, saved.grant.pool, [channelId]).catch(() => null) : null;
-    const row = await withChannelHealthActionLock(rt, ctx.station.id, () =>
-      store.transition(ctx.sourceId, channelId, (saved) => {
+    const row = await withChannelHealthActionLock(rt, ctx.station.id, async () => {
+      const target = item.source === "balance" ? await readChannel(ctx.station, channelId).catch(() => null) : null;
+      return store.transition(ctx.sourceId, channelId, (saved) => {
         check(saved, saved.item);
         if (saved.item.source === "balance") {
           const fresh = version === statusVersion(rt, ctx.station.id) && facts?.current() ? facts : null;
-          const status = fresh?.channels.get(channelId)?.status;
+          const status = target?.status ?? fresh?.channels.get(channelId)?.status;
           if (status != null && status !== observedStatus) throw actionError("CHANNEL_STATUS_CHANGED");
           saved.item.actualGaps = actualGaps(saved.item, observedStatus, fresh);
         }
@@ -453,7 +464,8 @@ export function createChannelHealthActions(rt, {
         saved.action.status = finalStatus(saved.action.items);
         saved.action.updatedAtMs = now();
         return { row: saved.action, reference: null, revoke: true };
-      }), true);
+      });
+    }, true);
     const resolved = row.items.find(i => i.channelId === channelId);
     if (resolved.source === "balance") await notifyBalance(rt, notify, [resolved], resolved.planId);
     return { action: actionRecord(row) };

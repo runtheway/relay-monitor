@@ -370,7 +370,7 @@ export function balanceSlot(channel, agent, refs) {
   return channel.singleKey === true && !agent.keyless && refs.length === 1 && agent.keys[0].i === 0 && refs[0];
 }
 
-export async function readBalanceChannels(station, config, targetIds) {
+export async function readBalanceChannels(station, config, targetIds, observed) {
   // rc.51 的分页项含完整转发配置。两次全量读取覆盖所有备选，治理目标还要逐项对照单渠道详情。
   async function details(previous) {
     const rows = await queryOwnChannels(station, { balanceDetails: true });
@@ -383,10 +383,13 @@ export async function readBalanceChannels(station, config, targetIds) {
         targets.set(id, detail);
       }));
     }
-    const changed = targetIds.filter(id => {
-      const configs = [previous?.get(id), channels.get(id), targets.get(id)].filter(Boolean).map(forwarding);
-      return new Set(configs).size > 1;
-    });
+    const changed = [];
+    for (const id of targetIds) {
+      const current = [channels.get(id), targets.get(id)].filter(Boolean);
+      observed?.push(...current);
+      if (previous?.has(id)) current.push(previous.get(id));
+      if (new Set(current.map(forwarding)).size > 1) changed.push(id);
+    }
     requireBinding(!changed.length, changed);
     if (readError) throw readError;
     for (const [id, detail] of targets) {
@@ -421,7 +424,7 @@ export async function readBalanceChannels(station, config, targetIds) {
   return { channels, snapshot, current };
 }
 
-export async function readBalanceDirectory(rt, ctx, pool, liveChannel, targetIds) {
+export async function readBalanceDirectory(rt, ctx, pool, liveChannel, targetIds, observed) {
   const config = keyAgentConfigOf(ctx.station);
   requireBinding(config && process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0" && accountIdentityNamespaceKey(await queryAccountIdentity(ctx.station, { redirect: "manual" })) === ctx.namespace);
   const candidates = rt.store.list({ includeUnmonitored: true }).filter((s) =>
@@ -442,7 +445,7 @@ export async function readBalanceDirectory(rt, ctx, pool, liveChannel, targetIds
     }
   }
 
-  const source = await readBalanceChannels(ctx.station, config, targetIds);
+  const source = await readBalanceChannels(ctx.station, config, targetIds, observed);
   const { channels, snapshot } = source;
   for (const [id, c] of channels) channels.set(id, liveChannel(ctx, c));
   const [rules, optoutRows] = await Promise.all([rt.reconciliation.listRules(),
