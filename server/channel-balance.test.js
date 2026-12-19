@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import mysql from "mysql2/promise";
 import { Store, stationBusinessVersion } from "../db/store.js";
-import { ownProbeRestriction } from "../lib/own-request-budget.js";
+import { ownProbeRestriction, ownRequestState } from "../lib/own-request-budget.js";
 import { readOwnAdminDirectory } from "./own-helpers.js";
 import { redactDiagnostic } from "../lib/connection-test.js";
 import { History } from "../db/history.js";
@@ -27,7 +27,7 @@ import { accumulateBuckets, bucketKeyOf, OWN_CHANNEL_TEST_TOKEN_NAMES } from "..
 import { balanceEvidence, parseBalanceResponse, queryAccountIdentity, queryNewApiKeyLogPage, queryNewApiStatus, queryOwnChannels, queryOwnChannelRevenue, queryOwnLogWindow, readBalanceEvidence, readOwnChannelById, singleKeyChannel, validBalanceTokenPage, verifyBalanceAdmin } from "../lib/providers.js";
 import { ChannelHealthStore, channelHealthSourceId, signedGrants } from "./channel-health-store.js";
 import { sameChannelStop, actionRecord, allowsCoverage, beginBalanceObservation, currentBalanceObservation, balanceProbes, balanceTestModels, balanceWriteEpoch, drainPlan } from "./channel-health-actions.js";
-import { balanceFingerprint, balancePool, balanceSlot, validBalanceSnapshot } from "./key-agent-identify.js";
+import { balanceFingerprint, balancePool, balanceSlot, readBalanceChannels, validBalanceSnapshot } from "./key-agent-identify.js";
 import { createChannelHealth } from "./channel-health.js";
 import { createChannelOnboardingModule } from "./channel-onboarding.js";
 import { handleChannelHealth } from "../app/api/channel-health/handler.js";
@@ -461,7 +461,7 @@ async function until(name, read, timeout = 120000, interval = 400) {
   assert.fail(name + " 超时");
 }
 
-function traceTransport(t, baseUrl, timeoutId) {
+function traceTransport(t, baseUrl, timeoutId, agentUrl) {
   const events = [], pending = new Map();
   const watch = (name, handler) => {
     const topic = channel("undici:" + name);
@@ -469,9 +469,11 @@ function traceTransport(t, baseUrl, timeoutId) {
     t.after(() => topic.unsubscribe(handler));
   };
   watch("client:sendHeaders", ({ request, socket }) => {
-    const path = new URL(request.path, request.origin).pathname;
-    if (new URL(request.origin).origin !== baseUrl || !path.startsWith("/api/")) return;
-    const event = { method: request.method, path, start: Date.now() };
+    const url = new URL(request.path, request.origin);
+    const path = url.pathname;
+    const agent = url.href === agentUrl;
+    if (!agent && (url.origin !== baseUrl || !path.startsWith("/api/"))) return;
+    const event = { method: request.method, path, start: Date.now(), agent };
     events.push(event);
     pending.set(request, event);
     // 只阻断指定实发 POST 的回包，保留服务器处理及客户端自身的超时和回读。
@@ -508,7 +510,7 @@ test("F6 隔离 rc.51 原生管理员自查、目录实读和未授权访问", a
     assert.ok(routes.isolated === true && routes.baseUrl === baseUrl);
   }
   const admin = { baseUrl, userId: process.env.BALANCE_ADMIN_USER_ID, accessToken: process.env.BALANCE_ADMIN_TOKEN };
-  const events = traceTransport(t, baseUrl);
+  const events = traceTransport(t, baseUrl, null, process.env.BALANCE_TEST_AGENT_URL?.replace(/\/+$/, "") + "/keys");
   const status = await fetch(baseUrl + "/api/status", { redirect: "error" });
   assert.equal((await status.json()).data.version, "v1.0.0-rc.51");
   const unauthorized = await fetch(baseUrl + "/api/channel/", { redirect: "error" });
@@ -517,6 +519,24 @@ test("F6 隔离 rc.51 原生管理员自查、目录实读和未授权访问", a
   const channels = await queryOwnChannels(admin, { fresh: true });
   assert.ok(channels.totalValidated && events.length >= 4 && events.every((e) => e.requestId));
   t.diagnostic(`管理员 #${admin.userId}，目录 ${channels.length} 项，${events.map((e) => [e.path, e.status, e.requestId].join(" ")).join("，")}`);
+  await t.test("治理目录两次全量核对，只有目标逐项读取详情", async (t) => {
+    required(["BALANCE_TEST_AGENT_URL", "BALANCE_TEST_AGENT_SECRET"]);
+    assert.ok(channels.length, "隔离目录须有渠道");
+    const config = { url: process.env.BALANCE_TEST_AGENT_URL, token: deriveAgentKeys(process.env.BALANCE_TEST_AGENT_SECRET).token };
+    const pages = events.filter((e) => e.path === "/api/channel/" && e.status === 200).length;
+    const target = channels.at(-1).id;
+    const offset = events.length, used = ownRequestState(baseUrl).used;
+    await queryAccountIdentity({ ...admin, type: "newapi" }, { redirect: "manual" });
+    const actual = await readBalanceChannels(admin, config, [target]);
+    assert.ok(actual.current() && actual.channels.size === channels.length);
+    for (const c of channels) assert.equal(actual.channels.get(c.id)?.configHash, c.configHash);
+    const reads = events.slice(offset);
+    const sweep = [...Array(pages).fill("/api/channel/"), "/api/channel/" + target];
+    assert.deepEqual(reads.map((e) => e.agent ? "Agent" : e.path), ["/api/user/self", ...sweep, "Agent", ...sweep]);
+    assert.ok(reads.every((e) => e.method === "GET" && e.status === 200 && (e.agent || e.requestId)));
+    assert.equal(ownRequestState(baseUrl).used - used, reads.length - 1);
+    t.diagnostic(`目录 ${channels.length} 项，${pages} 页，单目标自营 GET ${reads.length - 1} 次，Agent ${actual.snapshot.status}，readAt=${actual.snapshot.readAt}`);
+  });
 });
 
 async function consoleClient(pool, routes) {

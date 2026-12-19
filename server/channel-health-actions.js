@@ -314,8 +314,8 @@ export function createChannelHealthActions(rt, {
     }
   }
 
-  async function directory(ctx, pool) {
-    const facts = await readBalanceDirectory(rt, ctx, pool, liveChannel).catch(async (error) => {
+  async function directory(ctx, pool, targetIds) {
+    const facts = await readBalanceDirectory(rt, ctx, pool, liveChannel, targetIds).catch(async (error) => {
       if (error.changedId) {
         const saved = (await store.states(ctx.sourceId, error.changedId)).get(error.changedId);
         if (saved?.grant?.pool === pool) await invalidate(ctx, error.changedId, saved);
@@ -358,7 +358,7 @@ export function createChannelHealthActions(rt, {
       writable(epoch);
       await store.executor();
       await admin(ctx, saved.grant);
-      facts = await directory(ctx, saved.grant.pool);
+      facts = await directory(ctx, saved.grant.pool, [id]);
       evidence = await fresh(upstream, epoch, null);
       const channel = facts.channels.get(id);
       if (!facts.current() || !context(ctx.station.id)?.sourceId.equals(ctx.sourceId) || channel?.status !== 1
@@ -454,7 +454,7 @@ export function createChannelHealthActions(rt, {
         let code = probes.length !== item.requiredModels.length || !probes.length ? "RESTORE_RETEST_REQUIRED" : null;
         if (!code) {
           try {
-            const facts = await directory(ctx, saved.grant.pool);
+            const facts = await directory(ctx, saved.grant.pool, [id]);
             await checkStopped(ctx, facts, id, item, row.id);
             await admin(ctx, saved.grant);
             writable(balanceWriteEpoch());
@@ -696,7 +696,7 @@ export function createChannelHealthActions(rt, {
     const id = item.channelId, restore = row.action === "restore";
     const after = await read(ctx, id).catch(() => null);
     item.observedStatus = after?.status ?? null;
-    const refreshed = await directory(ctx, item.evidence.pool).catch(() => null);
+    const refreshed = await directory(ctx, item.evidence.pool, [id]).catch(() => null);
     const current = refreshed?.channels.get(id);
     const matches = after?.singleKey && after.configHash === item.configHash && current?.status === item.toStatus
       && current.configHash === item.configHash && current.revision === item.revision && refreshed.current()
@@ -738,7 +738,7 @@ export function createChannelHealthActions(rt, {
       if (!epoch) return;
       writable(epoch);
       await store.executor();
-      const facts = await directory(ctx, pool);
+      const facts = await directory(ctx, pool, selected.map(([id]) => id));
       ensureOwner(ctx, epoch, facts, observation);
       for (const [id, saved] of selected) {
         if (saved.balanceVersion !== facts.states.get(id)?.balanceVersion) throw actionError("BALANCE_VERSION_CONFLICT");
@@ -776,7 +776,7 @@ export function createChannelHealthActions(rt, {
         for (const item of row.items) {
           if (item.blockedCode) continue;
           try {
-            const next = await directory(ctx, pool);
+            const next = await directory(ctx, pool, [item.channelId]);
             if (basis(next, ids, coverageOf(next, ids)) !== original
                 || items.some((p) => next.channels.get(p.channelId)?.status !== (p.state === "confirmed" ? 2 : 1))) throw actionError("CHANNEL_STATUS_CHANGED");
             const grant = next.states.get(item.channelId).grant;
@@ -867,7 +867,7 @@ export function createChannelHealthActions(rt, {
     await store.executor();
     const saved = (await store.states(ctx.sourceId, job.channelId)).get(job.channelId);
     if (saved?.actionId !== id) throw actionError("RESTORE_NOT_OWNED");
-    const facts = await directory(ctx, saved.grant.pool);
+    const facts = await directory(ctx, saved.grant.pool, [job.channelId]);
     await checkStopped(ctx, facts, job.channelId, item, id);
     await admin(ctx, saved.grant);
     const obs = await fresh(rt.store.get(saved.grant.upstreamStationId), epoch, true);
@@ -902,7 +902,7 @@ export function createChannelHealthActions(rt, {
 
   async function finishProbe(ctx, job, attempt, success) {
     const { item, id } = job.restore;
-    const facts = await directory(ctx, item.evidence.pool);
+    const facts = await directory(ctx, item.evidence.pool, [job.channelId]);
     await checkStopped(ctx, facts, job.channelId, item, id);
     await store.retest(ctx.sourceId, job.channelId, id, item.version, (current) => {
       const last = current.retests.findLast((t) => t.model === job.model);
@@ -937,7 +937,7 @@ export function createChannelHealthActions(rt, {
       writable(epoch);
       await store.executor();
       connection = await admin(ctx, grant);
-      facts = await directory(ctx, grant.pool);
+      facts = await directory(ctx, grant.pool, [id]);
       await checkStopped(ctx, facts, id, result.targets[0], result.sourceActionId);
       Object.assign(result.targets[0], { dutyOperator: confirmation.dutyOperator, intentVerified: true, windowVerified: true });
     }

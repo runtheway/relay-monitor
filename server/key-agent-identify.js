@@ -359,7 +359,7 @@ function requireBinding(valid, changedId) {
 }
 
 const forwarding = (channel) => JSON.stringify([channel.id, channel.type, channel.baseUrl, channel.status,
-  channel.configHash, channel.rawGroup, channel.rawModels, channel.testModel, channel.autoBan, channel.statusTime, channel.statusReason]);
+  channel.configHash, channel.rawGroup, channel.rawModels, channel.testModel, channel.autoBan, channel.statusTime, channel.statusReason, channel.singleKey]);
 
 export function balanceFingerprint(raw, key) {
   return typeof raw === "string" && /^(?:sk-)?[a-zA-Z0-9_-]{16,}$/.test(raw)
@@ -370,11 +370,48 @@ export function balanceSlot(channel, agent, refs) {
   return channel.singleKey === true && !agent.keyless && refs.length === 1 && agent.keys[0].i === 0 && refs[0];
 }
 
-export async function readBalanceDirectory(rt, ctx, pool, liveChannel) {
+export async function readBalanceChannels(station, config, targetIds) {
+  // rc.51 的分页项含完整转发配置。两次全量读取覆盖所有备选，治理目标还要逐项对照单渠道详情。
+  async function details() {
+    const rows = await queryOwnChannels(station, { balanceDetails: true });
+    const channels = new Map(rows.map((c) => [c.id, c]));
+    for (let i = 0; i < targetIds.length; i += 4) {
+      await Promise.all(targetIds.slice(i, i + 4).map(async (id) => {
+        const detail = await readOwnChannelById(station, id);
+        requireBinding(detail && channels.has(id) && forwarding(detail) === forwarding(channels.get(id)));
+        channels.set(id, detail);
+      }));
+    }
+    return channels;
+  }
+  const before = await details();
+  const start = Date.now();
+  const snapshot = await fetchKeyAgentSnapshot({ url: config.url, token: config.token, fresh: true,
+    fetchImpl: async (url, options) => {
+      const response = await fetch(url, { ...options, redirect: "error", cache: "no-store" });
+      const serverTime = Date.parse(response.headers.get("date"));
+      requireBinding(Math.abs(Date.now() - serverTime) <= 2000);
+      return response;
+    } });
+  const end = Date.now();
+  requireBinding(validBalanceSnapshot(snapshot, start, end, end) && snapshot.channels.length === before.size);
+  const channels = await details();
+  requireBinding(channels.size === before.size);
+  const seen = new Set();
+  for (const agent of snapshot.channels) {
+    const c = channels.get(agent.id);
+    requireBinding(c && !seen.has(c.id) && agent.type === c.type && agent.status === c.status && agent.baseUrl === c.baseUrl
+      && before.has(c.id) && forwarding(before.get(c.id)) === forwarding(c));
+    seen.add(c.id);
+  }
+  const current = () => validBalanceSnapshot(snapshot, start, end, Date.now());
+  requireBinding(current());
+  return { channels, snapshot, current };
+}
+
+export async function readBalanceDirectory(rt, ctx, pool, liveChannel, targetIds) {
   const config = keyAgentConfigOf(ctx.station);
   requireBinding(config && process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0" && accountIdentityNamespaceKey(await queryAccountIdentity(ctx.station, { redirect: "manual" })) === ctx.namespace);
-  const catalogue = await queryOwnChannels(ctx.station, { fresh: true });
-  requireBinding(catalogue.totalValidated);
   const candidates = rt.store.list({ includeUnmonitored: true }).filter((s) =>
     !s.archivedAt && !s.isOwn && ["newapi", "sub2api", "sub2api-password"].includes(s.type));
   const versions = candidates.map((s) => [s.id, stationBusinessVersion(s), JSON.stringify(s.costAliases)]);
@@ -393,43 +430,19 @@ export async function readBalanceDirectory(rt, ctx, pool, liveChannel) {
     }
   }
 
-  async function details() {
-    const channels = new Map();
-    for (let i = 0; i < catalogue.length; i += 4) {
-      const batch = catalogue.slice(i, i + 4);
-      const found = await Promise.all(batch.map(({ id }) => readOwnChannelById(ctx.station, id)));
-      for (const [index, channel] of found.entries()) {
-        requireBinding(channel && forwarding(batch[index]) === forwarding(channel));
-        channels.set(channel.id, liveChannel(ctx, channel));
-      }
-    }
-    return channels;
-  }
-  const before = await details();
-  const start = Date.now();
-  const snapshot = await fetchKeyAgentSnapshot({ url: config.url, token: config.token, fresh: true,
-    fetchImpl: async (url, options) => {
-      const response = await fetch(url, { ...options, redirect: "error", cache: "no-store" });
-      const serverTime = Date.parse(response.headers.get("date"));
-      requireBinding(Math.abs(Date.now() - serverTime) <= 2000);
-      return response;
-    } });
-  const end = Date.now();
-  requireBinding(validBalanceSnapshot(snapshot, start, end, end) && snapshot.channels.length === before.size);
-  const channels = await details();
+  const source = await readBalanceChannels(ctx.station, config, targetIds);
+  const { channels, snapshot } = source;
+  for (const [id, c] of channels) channels.set(id, liveChannel(ctx, c));
   const [rules, optoutRows] = await Promise.all([rt.reconciliation.listRules(),
     new ReconciliationRepository(rt.pool).listChannelOptouts(ctx.station.id)]);
   const active = rules.filter((r) => r.ownStationId === ctx.station.id && r.enabled && !r.archivedAt
     && r.ownSource?.namespaceKey === ctx.namespace);
   const optouts = new Set(optoutRows.map((row) => Number(row.channelId)));
-  const seen = new Set(), domains = new Map(), members = [], identified = { ok: true, channels: [] };
+  const domains = new Map(), members = [], identified = { ok: true, channels: [] };
   const addressesOf = (s) => [s.baseUrl, ...(s.costAliases ?? [])].map(onboardingBaseUrl).filter(Boolean);
   const poolAddresses = new Set(candidates.filter((s) => balancePool(s) === pool).flatMap(addressesOf));
   for (const agent of snapshot.channels) {
     const c = channels.get(agent.id);
-    requireBinding(c && !seen.has(c.id) && agent.type === c.type && agent.status === c.status && agent.baseUrl === c.baseUrl
-      && before.get(c.id).singleKey === c.singleKey);
-    seen.add(c.id);
     const address = onboardingBaseUrl(c.baseUrl);
     const refs = agent.keys?.map((slot) => tokens.get(slot.f)) ?? [];
     const valid = balanceSlot(c, agent, refs);
@@ -463,7 +476,7 @@ export async function readBalanceDirectory(rt, ctx, pool, liveChannel) {
   requireBinding(members.length);
   const plan = planChannelKeyBindings(active, identified, members, optouts);
   requireBinding(!plan.changed, members[0]);
-  const current = () => validBalanceSnapshot(snapshot, start, end, Date.now())
+  const current = () => source.current()
     && versions.every(([id, version, aliases]) => stationBusinessVersion(rt.store.get(id)) === version
       && JSON.stringify(rt.store.get(id).costAliases) === aliases);
   requireBinding(current());
