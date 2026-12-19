@@ -19,6 +19,17 @@ export function actionFailure(error) {
   return Response.json({ code, error: errorText({ code }), ...(scope ? { scope } : {}) }, { status });
 }
 
+export function resolutionInput(body) {
+  const { actionId, observedStatus, confirmed } = body;
+  const dutyOperator = typeof body.dutyOperator === "string" ? body.dutyOperator.trim() : "";
+  const disposition = typeof body.disposition === "string" ? body.disposition.trim() : "";
+  if (body.action !== "resolve" || confirmed !== true || !isActionId(actionId) || !channelId(body.channelId)
+      || ![1, 2, 3].includes(observedStatus) || !dutyOperator || !disposition || [...disposition].length > 500
+      || Object.keys(body).some((key) => !["ownStationId", "action", "actionId", "channelId", "observedStatus",
+        "disposition", "dutyOperator", "confirmed"].includes(key))) return null;
+  return { actionId, channelId: body.channelId, observedStatus, disposition, dutyOperator };
+}
+
 export async function handleChannelHealthActions(request, rt, operation, actor) {
   const service = rt.channelHealth;
   if (!service) return actionFailure({ code: "NOT_READY", status: 503 });
@@ -34,15 +45,24 @@ export async function handleChannelHealthActions(request, rt, operation, actor) 
   const { station, conflict } = selectOwnStation(rt);
   if (conflict) return Response.json(conflict, { status: 409 });
   if (station?.id !== stationId) return notFound();
-  const ctx = service.context(stationId);
+  if (rt.store.auth.username && actor !== rt.store.auth.username) return actionFailure({ code: "BALANCE_DUTY_DENIED", status: 403 });
+  let ctx = service.context(stationId);
+  if (!ctx && operation === "execute" && body.action === "resolve") {
+    if (!resolutionInput(body)) return invalid();
+    try {
+      ctx = { station, sourceId: await service.store.originalSource(stationId, body.channelId) };
+    } catch (error) {
+      return actionFailure(error);
+    }
+  }
   if (!ctx) return actionFailure({ code: "CATALOGUE_UNVERIFIED" });
 
   if (operation === "list") {
     const id = query.get("actionId"), before = query.get("cursor");
     if (id !== null) {
       if (!isActionId(id) || before !== null) return invalid();
-      let row = await service.store.getAction(ctx.sourceId, id);
-      if (row?.status === "pending" && await service.actions.reconcilePending(ctx)) row = await service.store.getAction(ctx.sourceId, id);
+      const row = await service.store.getAction(ctx.sourceId, id);
+      if (row?.status === "pending") await service.actions.history(ctx, [row]);
       return row ? Response.json({ action: actionRecord(row) }) : notFound();
     }
     const cursor = before === null ? null : /^(\d{1,15}):(.+)$/.exec(before);
@@ -51,19 +71,25 @@ export async function handleChannelHealthActions(request, rt, operation, actor) 
     const pageOptions = {
       limit: limit + 1, cursor: cursor && { createdAtMs: Number(cursor[1]), id: cursor[2] },
     };
-    let rows = await service.store.listActions(ctx.sourceId, pageOptions);
-    if (rows.some(({ status }) => status === "pending") && await service.actions.reconcilePending(ctx)) {
-      rows = await service.store.listActions(ctx.sourceId, pageOptions);
-    }
+    const rows = await service.actions.history(ctx, await service.store.listActions(ctx.sourceId, pageOptions));
     const page = rows.slice(0, limit);
     const last = page.at(-1);
     return Response.json({ items: page.map(actionRecord), nextCursor: rows.length > limit ? `${last.createdAtMs}:${last.id}` : null });
   }
   if (operation === "execute") {
-    const { previewHash, confirmed } = body;
+    if (body.action === "resolve") {
+      const input = resolutionInput(body);
+      if (!input) return invalid();
+      return service.actions.resolve(ctx, input, actor).then((result) => Response.json(result), actionFailure);
+    }
+    const { previewHash, confirmed, intentVerified, windowVerified } = body;
+    const dutyOperator = typeof body.dutyOperator === "string" ? body.dutyOperator.trim() : "";
     if (confirmed !== true || typeof previewHash !== "string" || !previewHash || previewHash.length > 4096
-      || Object.keys(body).some((key) => !["ownStationId", "previewHash", "confirmed"].includes(key))) return invalid();
-    return service.actions.execute(ctx, previewHash, actor).then((result) => Response.json(result), actionFailure);
+        || ("intentVerified" in body || "windowVerified" in body || "dutyOperator" in body)
+          && (!dutyOperator || intentVerified !== true || windowVerified !== true)
+        || Object.keys(body).some((key) => !["ownStationId", "previewHash", "confirmed", "dutyOperator", "intentVerified", "windowVerified"].includes(key))) return invalid();
+    return service.actions.execute(ctx, previewHash, actor, { dutyOperator, intentVerified, windowVerified })
+      .then((result) => Response.json(result), actionFailure);
   }
   const { action, channelIds, incidentId } = body;
   if (Object.keys(body).some((key) => !["ownStationId", "action", "channelIds", "incidentId"].includes(key))) return invalid();

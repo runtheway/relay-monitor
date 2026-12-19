@@ -294,9 +294,18 @@ export async function ensureSchema(pool) {
     source_id BINARY(32) NOT NULL, channel_id INT NOT NULL,
     monitored TINYINT NOT NULL DEFAULT 0,
     auto_enabled TINYINT NOT NULL DEFAULT 1, test_models JSON NULL, state_json JSON NULL,
+    balance_grant JSON NULL, balance_version BIGINT UNSIGNED NOT NULL DEFAULT 0, balance_action_id CHAR(36) NULL,
     PRIMARY KEY (source_id, channel_id)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
   await addColumnIfMissing(pool, "channel_health_state", "monitored", "TINYINT NOT NULL DEFAULT 0");
+  const [governance] = await pool.query(`SELECT TABLE_NAME FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'channel_health_state'
+    GROUP BY TABLE_NAME HAVING SUM(COLUMN_NAME IN ('balance_grant', 'balance_version', 'balance_action_id')) < 3`);
+  if (governance.length) {
+    await addColumnIfMissing(pool, "channel_health_state", "balance_grant", "JSON NULL");
+    await addColumnIfMissing(pool, "channel_health_state", "balance_version", "BIGINT UNSIGNED NOT NULL DEFAULT 0");
+    await addColumnIfMissing(pool, "channel_health_state", "balance_action_id", "CHAR(36) NULL");
+  }
   await pool.query(`CREATE TABLE IF NOT EXISTS channel_health_attempts (
     source_id BINARY(32) NOT NULL, channel_id INT NOT NULL, trigger_kind TINYINT NOT NULL,
     slot_ms BIGINT NOT NULL, attempt_no TINYINT NOT NULL, observed_at_ms BIGINT NOT NULL,
