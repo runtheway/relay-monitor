@@ -52,22 +52,13 @@ export type ChannelHealthItem = {
   attribution: { upstreamAccountId: string; sharedKeyId: string | null } | null;
   consoleDrained?: boolean;
   restoreActionId?: string | null;
-  monitored?: boolean;
-  balanceEnabled?: boolean;
-  allowLastRoute?: boolean;
-  balanceVersion?: string;
-  blockedCode?: string | null;
-  canRestore?: boolean;
 };
 
 export type ChannelBalanceConfigResponse = {
-  channelId?: number;
+  channelId: number;
   balanceEnabled: boolean;
   allowLastRoute: boolean;
   balanceVersion: string;
-  blockedCode?: string | null;
-  canRestore?: boolean;
-  restoreActionId?: string | null;
 };
 
 export type ChannelHealthIncident = {
@@ -145,7 +136,12 @@ export type ChannelHealthDetailResponse = {
   asOf: number;
   range: "24h" | "7d";
   startMs: number;
-  summary: Omit<ChannelHealthItem, "availability24h" | "heartbeat">;
+  summary: Omit<ChannelHealthItem, "availability24h" | "heartbeat"> & ChannelBalanceConfigResponse & {
+    monitored: boolean;
+    blockedCode: string | null;
+    canRestore: boolean;
+    restoreActionId: string | null;
+  };
   supportedModels: string[];
   maxModels: number;
   modelSummaries: ModelHealthSummary[];
@@ -243,7 +239,7 @@ export type ChannelActionItemRecord = {
   toStatus: number;
   observedStatus: number | null;
   confirmedAtMs?: number | null;
-  state: "not_sent" | "sending" | "confirmed" | "failed" | "unconfirmed";
+  state: "not_sent" | "sending" | "confirmed" | "failed" | "unconfirmed" | "resolved";
   ack: "changed" | "unchanged" | "rejected" | "unknown" | null;
   code: string | null;
   blockedCode?: string | null;
@@ -263,7 +259,7 @@ export type ChannelActionRecord = {
   action: ChannelActionKind;
   actor: string;
   sourceActionId: string | null;
-  status: "pending" | "confirmed" | "partial" | "unconfirmed" | "failed";
+  status: "pending" | "confirmed" | "partial" | "unconfirmed" | "failed" | "resolved";
   createdAtMs: number;
   updatedAtMs: number;
   items: ChannelActionItemRecord[];

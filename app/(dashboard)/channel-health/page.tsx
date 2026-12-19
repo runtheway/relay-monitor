@@ -1085,10 +1085,6 @@ export default function ChannelHealthPage() {
           setActionsHistoryOpen(false);
           setActionModalReq({ action: "restore", channelId, titleHint: `${channelName}（#${channelId}）` });
         }}
-        onRequestResolve={(req) => {
-          setActionsHistoryOpen(false);
-          setActionModalReq(req);
-        }}
       />
 
       <ChannelHealthManageDrawer

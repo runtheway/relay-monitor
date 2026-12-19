@@ -232,6 +232,7 @@ export async function handleChannelHealth(request, rt, operation, params, actor)
   return Response.json({
     asOf, range, startMs,
     summary: { ...channelSummary(channel, saved, attribution.get(channelId), monitoring),
+      monitored: saved?.monitored === true,
       balanceEnabled: grant?.enabled === true, allowLastRoute: grant?.allowLastRoute === true,
       balanceVersion: saved?.balanceVersion ?? "0", blockedCode, canRestore: ownership.has(channelId) && !blockedCode,
       consoleDrained: ownership.has(channelId), restoreActionId: ownership.get(channelId) ?? null },

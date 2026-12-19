@@ -13,7 +13,7 @@ import type {
   ChannelActionListResponse,
   ChannelActionRecord,
 } from "./types";
-import type { ActionModalResolveRequest } from "./action-modal";
+import { ChannelHealthActionModal, type ActionModalResolveRequest } from "./action-modal";
 
 type Props = {
   open: boolean;
@@ -21,7 +21,6 @@ type Props = {
   tz?: string;
   onClose: () => void;
   onRequestRestore: (channelId: number, channelName: string) => void;
-  onRequestResolve?: (req: ActionModalResolveRequest) => void;
 };
 
 const GAP_PREVIEW_LIMIT = 6;
@@ -104,11 +103,11 @@ export function ChannelHealthActionsDrawer({
   tz,
   onClose,
   onRequestRestore,
-  onRequestResolve,
 }: Props) {
   const screens = Grid.useBreakpoint();
   const isMobile = screens.md === false;
   const [items, setItems] = useState<ChannelActionRecord[]>([]);
+  const [resolution, setResolution] = useState<ActionModalResolveRequest | null>(null);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -164,7 +163,7 @@ export function ChannelHealthActionsDrawer({
       title={
         <div>
           <div>{COPY.actions.historyTitle}</div>
-          <div className="jy-ch-sub" style={{ maxWidth: "100%" }}>
+          <div className="jy-ch-sub" style={{ maxWidth: "100%", whiteSpace: "normal" }}>
             {COPY.actions.historySubtitle}
           </div>
         </div>
@@ -206,7 +205,8 @@ export function ChannelHealthActionsDrawer({
                   const displayName = item.name || COPY.actions.channelIdTag(item.channelId);
                   const sourceText = item.source ? COPY.actions.historySourceLabel[item.source] || "" : "";
                   const reasonText = item.reason ? reasonLabel(item.reason) : "";
-                  const blockedText = item.blockedCode ? reasonLabel(item.blockedCode) || COPY.balance.blockedFallback : "";
+                  const blockedText = item.blockedCode && item.blockedCode !== item.code
+                    ? reasonLabel(item.blockedCode) || COPY.balance.blockedFallback : "";
                   const itemError = item.code === "ACCESS_TOKEN_SCOPE_DENIED" && item.scope
                     ? COPY.actions.scopeMissingHint(item.scope)
                     : item.code ? reasonLabel(item.code) || "" : "";
@@ -232,7 +232,7 @@ export function ChannelHealthActionsDrawer({
                             {item.confirmedAtMs != null
                               ? ` · ${COPY.actions.historyConfirmedAt}：${formatZonedDateTime(item.confirmedAtMs, tz)}`
                               : ""}
-                            {reasonText ? ` · ${reasonText}` : ""}
+                            {reasonText && ` · ${rec.action === "restore" ? COPY.actions.originalReason(reasonText) : reasonText}`}
                             {!plannedGaps.length && !actualGaps.length && item.coverageCounts
                               ? ` · ${COPY.actions.historyCoverageBrief(item.coverageCounts.covered_verified, item.coverageCounts.covered_unprobed)}`
                               : ""}
@@ -256,13 +256,13 @@ export function ChannelHealthActionsDrawer({
                               {COPY.actions.historyCheckRestore}
                             </Button>
                           )}
-                          {item.state === "unconfirmed" && !item.resolution && onRequestResolve && (
+                          {item.state === "unconfirmed" && !item.resolution && (
                             <Button
                               size="small"
                               type="primary"
                               ghost
                               onClick={() =>
-                                onRequestResolve({
+                                setResolution({
                                   action: "resolve",
                                   actionId: rec.id,
                                   channelId: item.channelId,
@@ -357,6 +357,17 @@ export function ChannelHealthActionsDrawer({
             </div>
           )}
         </div>
+      )}
+      {resolution && (
+        <ChannelHealthActionModal
+          open
+          ownStationId={ownStationId}
+          request={resolution}
+          channelNameById={new Map([[resolution.channelId, resolution.channelName]])}
+          tz={tz}
+          onClose={() => setResolution(null)}
+          onCompleted={() => void load(null)}
+        />
       )}
     </Drawer>
   );

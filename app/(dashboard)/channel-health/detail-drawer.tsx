@@ -141,9 +141,6 @@ export function ChannelHealthDetailDrawer({
                 balanceEnabled: res.balanceEnabled,
                 allowLastRoute: res.allowLastRoute,
                 balanceVersion: res.balanceVersion,
-                ...(res.blockedCode !== undefined ? { blockedCode: res.blockedCode } : {}),
-                ...(res.canRestore !== undefined ? { canRestore: res.canRestore } : {}),
-                ...(res.restoreActionId !== undefined ? { restoreActionId: res.restoreActionId } : {}),
               },
             }
           : prev,
@@ -756,7 +753,7 @@ export function ChannelHealthDetailDrawer({
               )}
             </div>
 
-            {summary.monitored !== false && (
+            {summary.monitored && (
               <div style={{ marginTop: 16, paddingTop: 12, borderTop: "1px solid var(--jy-rule-soft)" }}>
                 <Popconfirm
                   title={COPY.drawer.removeConfirmTitle}

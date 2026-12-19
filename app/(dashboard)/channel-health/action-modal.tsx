@@ -21,13 +21,12 @@ const COVERAGE_PREVIEW_LIMIT = 12;
 const JOB_POLL_MS = 1200;
 const JOB_POLL_MAX_MS = 5 * 60_000;
 const DISPOSITION_MAX = 500;
-const PREVIEW_EXPIRED_CODES = new Set(["ACTION_PREVIEW_STALE", "PREVIEW_EXPIRED", "PREVIEW_MISMATCH"]);
 
 export type ActionModalResolveRequest = {
   action: "resolve";
   actionId: string;
   channelId: number;
-  channelName?: string;
+  channelName: string;
   observedStatus?: number | null;
   titleHint?: string;
 };
@@ -276,17 +275,7 @@ export function ChannelHealthActionModal({
   };
 
   const handleResolveExecute = async () => {
-    if (!request || request.action !== "resolve" || busy || !confirmed) return;
-    const trimmedDuty = dutyOperator.trim();
-    const trimmedDisposition = resolveDisposition.trim();
-    if (
-      !isValidObservedStatus(resolveObservedStatus) ||
-      !trimmedDuty ||
-      trimmedDisposition.length < 1 ||
-      trimmedDisposition.length > DISPOSITION_MAX
-    ) {
-      return;
-    }
+    if (request?.action !== "resolve" || !canExecute) return;
     setExecuting(true);
     setExecError(null);
     try {
@@ -376,7 +365,7 @@ export function ChannelHealthActionModal({
     } catch (err: any) {
       if (!aliveRef.current) return;
       setExecError(describeChannelHealthError(err, COPY.actions.executeFailed));
-      if (typeof err?.code === "string" && PREVIEW_EXPIRED_CODES.has(err.code)) {
+      if (err?.code === "ACTION_PREVIEW_STALE") {
         setConfirmed(false);
         setPreview((prev) => (prev ? { ...prev, previewHash: null, expiresAtMs: null } : prev));
       }
@@ -432,8 +421,7 @@ export function ChannelHealthActionModal({
       ? Boolean(
           isValidObservedStatus(resolveObservedStatus) &&
             trimmedDuty.length > 0 &&
-            trimmedDisposition.length >= 1 &&
-            trimmedDisposition.length <= DISPOSITION_MAX &&
+            trimmedDisposition && [...trimmedDisposition].length <= DISPOSITION_MAX &&
             confirmed &&
             !busy &&
             !result,
@@ -635,8 +623,7 @@ export function ChannelHealthActionModal({
             <Input.TextArea
               rows={3}
               value={resolveDisposition}
-              maxLength={DISPOSITION_MAX}
-              showCount
+              count={{ show: true, max: DISPOSITION_MAX, strategy: (text) => [...text.trim()].length }}
               disabled={busy}
               placeholder={COPY.actions.resolveDispositionPlaceholder}
               onChange={(e) => setResolveDisposition(e.target.value)}

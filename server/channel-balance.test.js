@@ -793,6 +793,7 @@ test("F6/F9 从真实启用渠道触发耗尽停用、营业中断、专测和�
   };
   for (const id of ids) {
     const summary = await detail(id);
+    assert.equal(summary.monitored, (await state(id)).monitored);
     assert.match(summary.balanceVersion, /^\d+$/);
     assert.ok(!summary.balanceEnabled && !summary.allowLastRoute);
     const granted = await config(id, true, summary.balanceVersion);
