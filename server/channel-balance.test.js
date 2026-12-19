@@ -27,7 +27,7 @@ import { refreshStation } from "./refresh.js";
 import { ensureSchema } from "../db/pool.js";
 import { accumulateBuckets, bucketKeyOf, OWN_CHANNEL_TEST_TOKEN_NAMES } from "../lib/own-log-bucket.js";
 import { balanceEvidence, parseBalanceResponse, queryAccountIdentity, queryNewApiKeyLogPage, queryNewApiStatus, queryOwnChannels, queryOwnChannelRevenue, queryOwnLogWindow, readBalanceEvidence, readOwnChannelById, singleKeyChannel, updateOwnChannelStatus, validBalanceTokenPage, verifyBalanceAdmin } from "../lib/providers.js";
-import { ChannelHealthStore, channelHealthSourceId, signedGrants } from "./channel-health-store.js";
+import { approved, ChannelHealthStore, channelHealthSourceId, signedGrants } from "./channel-health-store.js";
 import { stopDigest, frozenConfiguration, withChannelHealthActionLock, withCurrentCoverage, sameChannelStop, actionRecord, allowsCoverage, beginBalanceObservation, currentBalanceObservation, balanceProbes, balanceTestModels, balanceWriteEpoch, drainPlan } from "./channel-health-actions.js";
 import { channelSummary } from "./channel-health-view.js";
 import { balanceFingerprint, balancePool, balanceSlot, readBalanceChannels, readBalanceDirectory, validBalanceSnapshot } from "./key-agent-identify.js";
@@ -1113,6 +1113,47 @@ for (const [id, failure, patch] of [[16, "状态", { test_model: "gpt-4o" }], [1
       if (failure === "状态") await updateOwnChannelStatus(ctx.station, 1, 1);
     }
     assert.equal((await checkInvalidated(t, f, prior)).actionId, null);
+  });
+}
+
+for (const [id, bindingError] of [[20, false], [21, true]]) {
+  test(`终验 目录${bindingError ? "归属异常" : "核对完成"}后读取授权前重新签核，旧配置变化保留新签核`, async t => {
+    const f = await regressionSource(t, id);
+    const { ctx, rt, store, input } = f;
+    await nativeStop(t, f, true, false);
+    const prior = await f.state(), reference = randomUUID(), change = nativeConfig(ctx, f.channel);
+    if (bindingError) await changeFirstBinding(t, f);
+    const upstream = rt.store.get(input.upstreamStationId);
+    const observation = beginBalanceObservation(rt, upstream, Date.now());
+    const amount = await readBalanceEvidence(upstream);
+    // 执行者独占一个连接，第二轮详情返回时占住另一个，让目录之后的数据库操作排队。
+    const pool = mysql.createPool(process.env.BALANCE_TEST_MYSQL_DSN + "?connectionLimit=2");
+    t.after(() => pool.end());
+    const health = createChannelHealth(rt, { store: new ChannelHealthStore(pool) });
+    let reads = 0, blocker;
+    onHeaders(t, ({ request }) => {
+      if (request.origin === ctx.station.baseUrl && request.path === "/api/channel/" + id && ++reads === 2) {
+        blocker = pool.getConnection();
+      }
+    });
+    change({ auto_ban: 1 });
+    const pending = assert.rejects(health.balanceSaved(observation, amount), bindingError
+      ? { code: "SOURCE_BINDING_UNCONFIRMED", changedIds: [1] } : { code: "CHANNEL_CONFIG_CHANGED" });
+    try {
+      assert.ok(await Promise.race([once(pool, "enqueue"), pending]));
+      assert.equal(reads, 2);
+      change({});
+      await store.importGrants(f.raw, { ...f.approval, reference,
+        channels: [{ ...input, expectedVersion: prior.balanceVersion }] });
+    } finally {
+      (await blocker)?.release();
+      if (reads < 2) change({});
+    }
+    await pending;
+    const saved = await f.state();
+    assert.deepEqual([saved.grant.approvalRef, approved(saved.grant), saved.balanceVersion],
+      [reference, true, String(BigInt(prior.balanceVersion) + 1n)]);
+    t.diagnostic(`#${id} 详情读取 ${reads} 次，签核 ${prior.grant.approvalRef}→${reference}，代次 ${prior.balanceVersion}→${saved.balanceVersion}`);
   });
 }
 

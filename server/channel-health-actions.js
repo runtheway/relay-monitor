@@ -354,10 +354,11 @@ export function createChannelHealthActions(rt, {
   }
 
   async function directory(ctx, pool, targetIds) {
+    // 目录读取期间可能重新签核，配置比较和撤权必须使用读取前的同一份签核。
+    const states = await store.states(ctx.sourceId);
     const observed = [];
     const facts = await readBalanceDirectory(rt, ctx, pool, liveChannel, targetIds, observed).catch(async (error) => {
       if (observed.length || error.changedIds?.length) {
-        const states = await store.states(ctx.sourceId);
         const changed = new Set(error.changedIds);
         for (const channel of observed) {
           const saved = states.get(channel.id);
@@ -370,7 +371,7 @@ export function createChannelHealthActions(rt, {
       }
       throw error;
     });
-    const [states, rows] = await Promise.all([store.states(ctx.sourceId), store.currentActions(ctx.sourceId)]);
+    const rows = await store.currentActions(ctx.sourceId);
     const byId = new Map(rows.map((row) => [row.id, row]));
     const latest = new Map(), unavailable = new Set(), summaries = new Map();
     for (const [id, channel] of facts.channels) {
