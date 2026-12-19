@@ -12,6 +12,7 @@ type Props = {
   ownStationId: string;
   onClose: () => void;
   onSaved: () => void;
+  onOpenDetail?: (channelId: number) => void;
 };
 
 type FilterTab = "all" | "enabled" | "selected";
@@ -22,7 +23,7 @@ function routeStatusMeta(status: number): { level: "good" | "crit" | "muted"; la
   return { level: "muted", label: COPY.manage.statusDisabled };
 }
 
-export function ChannelHealthManageDrawer({ open, ownStationId, onClose, onSaved }: Props) {
+export function ChannelHealthManageDrawer({ open, ownStationId, onClose, onSaved, onOpenDetail }: Props) {
   const { message } = App.useApp();
   const screens = Grid.useBreakpoint();
   const isMobile = screens.md === false;
@@ -223,17 +224,31 @@ export function ChannelHealthManageDrawer({ open, ownStationId, onClose, onSaved
                 const checked = selectedIds.has(it.channelId);
                 const statusMeta = routeStatusMeta(it.channelStatus);
                 return (
-                  <label key={it.channelId} className={`jy-ch-manage-item${checked ? " is-selected" : ""}`}>
-                    <Checkbox checked={checked} onChange={(e) => toggleOne(it.channelId, e.target.checked)} />
-                    <div className="jy-ch-manage-info">
-                      <div className="jy-ch-name">{it.name}</div>
-                      <div className="jy-ch-sub">
-                        {it.upstream?.name || COPY.unboundUpstream}
-                        {it.customModelCount > 0 ? ` · ${COPY.manage.customModelsTag(it.customModelCount)}` : ""}
+                  <div key={it.channelId} className={`jy-ch-manage-item${checked ? " is-selected" : ""}`}>
+                    <label style={{ display: "flex", alignItems: "center", gap: 10, flex: 1, minWidth: 0, cursor: "pointer" }}>
+                      <Checkbox checked={checked} onChange={(e) => toggleOne(it.channelId, e.target.checked)} />
+                      <div className="jy-ch-manage-info">
+                        <div className="jy-ch-name">{it.name}</div>
+                        <div className="jy-ch-sub">
+                          {it.upstream?.name || COPY.unboundUpstream}
+                          {it.customModelCount > 0 ? ` · ${COPY.manage.customModelsTag(it.customModelCount)}` : ""}
+                        </div>
                       </div>
+                    </label>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      {!it.monitored && onOpenDetail && (
+                        <Button
+                          type="link"
+                          size="small"
+                          style={{ paddingInline: 4 }}
+                          onClick={() => onOpenDetail(it.channelId)}
+                        >
+                          {COPY.manage.viewDetailBtn}
+                        </Button>
+                      )}
+                      <StatusTag level={statusMeta.level}>{statusMeta.label}</StatusTag>
                     </div>
-                    <StatusTag level={statusMeta.level}>{statusMeta.label}</StatusTag>
-                  </label>
+                  </div>
                 );
               })}
             </div>

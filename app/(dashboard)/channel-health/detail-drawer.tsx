@@ -1,11 +1,13 @@
 "use client";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { App, Button, Checkbox, Drawer, Grid, Input, Popconfirm, Spin, Switch, Tooltip } from "antd";
+import { CHANNEL_HEALTH_PENDING_JOB_STATES } from "../../../lib/channel-health";
 import { api } from "../../../lib/client";
 import { formatZonedTime } from "../../../lib/format";
 import { StatusTag } from "../../components/status";
 import { COPY } from "./copy";
 import {
+  describeChannelHealthError,
   formatAvailability,
   formatLatency,
   labelOfOutcome,
@@ -13,8 +15,16 @@ import {
   levelOfOutcome,
   reasonLabel,
 } from "./types";
-import type { ChannelHealthDetailResponse, ChannelHealthIncident, HealthAttemptRecord } from "./types";
+import type {
+  ChannelBalanceConfigResponse,
+  ChannelHealthDetailResponse,
+  ChannelHealthIncident,
+  HealthAttemptRecord,
+} from "./types";
 import type { ActionModalRequest } from "./action-modal";
+
+const RETEST_POLL_MS = 1200;
+const RETEST_POLL_MAX_MS = 5 * 60_000;
 
 type Props = {
   open: boolean;
@@ -59,7 +69,18 @@ export function ChannelHealthDetailDrawer({
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
+  const [savingBalance, setSavingBalance] = useState(false);
+  const [balanceError, setBalanceError] = useState<string | null>(null);
+  const [retestingRestore, setRetestingRestore] = useState(false);
   const [modelSearch, setModelSearch] = useState("");
+  const aliveRef = useRef(true);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const loadDetail = useCallback(
     async (cursor?: string | null) => {
@@ -88,11 +109,113 @@ export function ChannelHealthDetailDrawer({
     if (!open) return;
     setSelectedModel(initialModel ?? null);
     setModelSearch("");
+    setBalanceError(null);
   }, [open, channelId, initialModel]);
 
   useEffect(() => {
     loadDetail(null);
   }, [loadDetail]);
+
+  const updateBalanceConfig = async (next: { balanceEnabled: boolean; allowLastRoute: boolean }) => {
+    if (!ownStationId || !channelId || savingBalance || !detail?.summary) return;
+    const expectedVersion = detail.summary.balanceVersion;
+    if (typeof expectedVersion !== "string" || !expectedVersion) return;
+    setSavingBalance(true);
+    setBalanceError(null);
+    try {
+      const res = (await api(`/api/channel-health/${channelId}/config?ownStationId=${encodeURIComponent(ownStationId)}`, {
+        method: "PATCH",
+        body: {
+          balanceEnabled: next.balanceEnabled,
+          allowLastRoute: next.allowLastRoute,
+          expectedVersion,
+        },
+      })) as ChannelBalanceConfigResponse;
+      if (!aliveRef.current) return;
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              summary: {
+                ...prev.summary,
+                balanceEnabled: res.balanceEnabled,
+                allowLastRoute: res.allowLastRoute,
+                balanceVersion: res.balanceVersion,
+                ...(res.blockedCode !== undefined ? { blockedCode: res.blockedCode } : {}),
+                ...(res.canRestore !== undefined ? { canRestore: res.canRestore } : {}),
+                ...(res.restoreActionId !== undefined ? { restoreActionId: res.restoreActionId } : {}),
+              },
+            }
+          : prev,
+      );
+      message.success(COPY.balance.saved);
+      onConfigSaved();
+      await loadDetail(null);
+    } catch (err: any) {
+      if (!aliveRef.current) return;
+      const errText = describeChannelHealthError(err, COPY.balance.saveFailed);
+      setBalanceError(errText);
+      message.error(errText);
+      if (err?.status === 409) await loadDetail(null);
+    } finally {
+      if (aliveRef.current) setSavingBalance(false);
+    }
+  };
+
+  const handleRestoreRetest = async () => {
+    const restoreActionId = detail?.summary?.restoreActionId;
+    if (!ownStationId || !channelId || !restoreActionId || retestingRestore || probing) return;
+    setRetestingRestore(true);
+    setBalanceError(null);
+    try {
+      const res = await api(`/api/channel-health/${channelId}/probe?ownStationId=${encodeURIComponent(ownStationId)}`, {
+        method: "POST",
+        body: { restoreActionId },
+      });
+      const jobs: Array<{ jobId: string; state: string }> =
+        Array.isArray(res?.jobs) && res.jobs.length ? res.jobs : res?.jobId ? [{ jobId: res.jobId, state: res.state }] : [];
+      if (!jobs.length) {
+        const errText = describeChannelHealthError(res, COPY.balance.retestFailed);
+        setBalanceError(errText);
+        message.warning(errText);
+        return;
+      }
+      message.info(COPY.balance.retestSubmitted);
+      const pending = new Set(jobs.map((j) => j.jobId));
+      const deadline = Date.now() + RETEST_POLL_MAX_MS;
+      let consecutiveErrors = 0;
+      while (pending.size > 0 && aliveRef.current && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, RETEST_POLL_MS));
+        if (!aliveRef.current) return;
+        let roundOk = false;
+        for (const jobId of [...pending]) {
+          try {
+            const st = await api(
+              `/api/channel-health/${channelId}/probe?ownStationId=${encodeURIComponent(ownStationId)}&jobId=${encodeURIComponent(jobId)}`,
+            );
+            roundOk = true;
+            if (!CHANNEL_HEALTH_PENDING_JOB_STATES.includes(st.state)) pending.delete(jobId);
+          } catch {
+            // 保留任务待下次查询，连续失败 3 轮后提示刷新
+          }
+        }
+        if (roundOk) consecutiveErrors = 0;
+        else if (++consecutiveErrors >= 3) break;
+      }
+      if (!aliveRef.current) return;
+      await loadDetail(null);
+      onConfigSaved();
+      if (pending.size > 0) message.info(COPY.balance.retestTimeout);
+      else message.success(COPY.balance.retestDone);
+    } catch (err: any) {
+      if (!aliveRef.current) return;
+      const errText = describeChannelHealthError(err, COPY.balance.retestFailed);
+      setBalanceError(errText);
+      message.error(errText);
+    } finally {
+      if (aliveRef.current) setRetestingRestore(false);
+    }
+  };
 
   const updateConfig = async (patch: { autoEnabled?: boolean; testModels?: string[] | null }) => {
     if (!ownStationId || !channelId || savingConfig) return;
@@ -211,7 +334,7 @@ export function ChannelHealthDetailDrawer({
                 {COPY.actions.drainBtn}
               </Button>
             )}
-            {onRequestAction && summary.consoleDrained && (
+            {onRequestAction && (summary.consoleDrained || summary.canRestore || Boolean(summary.restoreActionId)) && (
               <Button
                 size="small"
                 type="primary"
@@ -258,6 +381,139 @@ export function ChannelHealthDetailDrawer({
               </span>
             </div>
           )}
+
+          {summary.monitored === false && (
+            <div className="jy-ch-act-notice jy-ch-act-notice--warn" style={{ marginBottom: 14 }}>
+              {COPY.drawer.unmonitoredHint}
+            </div>
+          )}
+
+          {/* 逐渠道余额自动停用与恢复 */}
+          <div className="jy-ch-drawer-sec" style={{ paddingBottom: 14, borderBottom: "1px solid var(--jy-rule)" }}>
+            <div className="jy-ch-drawer-title">
+              <span>{COPY.balance.sectionTitle}</span>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <StatusTag level={summary.balanceEnabled ? "good" : "muted"}>
+                  {summary.balanceEnabled ? COPY.balance.enabledTag : COPY.balance.disabledTag}
+                </StatusTag>
+                {summary.allowLastRoute && <StatusTag level="warn">{COPY.balance.lastRouteTag}</StatusTag>}
+              </div>
+            </div>
+
+            {balanceError && (
+              <div className="jy-ch-act-notice jy-ch-act-notice--crit" style={{ marginBottom: 10 }}>
+                {balanceError}
+              </div>
+            )}
+
+            {summary.blockedCode && (
+              <div className="jy-ch-act-notice jy-ch-act-notice--warn" style={{ marginBottom: 10 }}>
+                {COPY.balance.blockedLabel}：{reasonLabel(summary.blockedCode) || COPY.balance.blockedFallback}
+              </div>
+            )}
+
+            <div className="jy-ch-field" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <div>
+                <div style={{ fontSize: 13 }}>{COPY.balance.enableSwitch}</div>
+                <div className="jy-ch-field-hint">{COPY.balance.enableHint}</div>
+              </div>
+              <Switch
+                checked={Boolean(summary.balanceEnabled)}
+                loading={savingBalance}
+                disabled={savingBalance || typeof summary.balanceVersion !== "string"}
+                onChange={(checked) =>
+                  void updateBalanceConfig({
+                    balanceEnabled: checked,
+                    allowLastRoute: checked ? Boolean(summary.allowLastRoute) : false,
+                  })
+                }
+              />
+            </div>
+
+            <div className="jy-ch-field" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <div>
+                <div style={{ fontSize: 13 }}>{COPY.balance.lastRouteSwitch}</div>
+              </div>
+              <Switch
+                checked={Boolean(summary.allowLastRoute)}
+                loading={savingBalance}
+                disabled={
+                  savingBalance ||
+                  typeof summary.balanceVersion !== "string" ||
+                  (!summary.balanceEnabled && !summary.allowLastRoute)
+                }
+                onChange={(checked) =>
+                  void updateBalanceConfig({
+                    balanceEnabled: Boolean(summary.balanceEnabled),
+                    allowLastRoute: checked,
+                  })
+                }
+              />
+            </div>
+
+            <div className="jy-ch-act-notice jy-ch-act-notice--warn" style={{ marginBottom: 10 }}>
+              {COPY.balance.lastRouteWarn}
+            </div>
+
+            {typeof summary.balanceVersion !== "string" && (
+              <div className="jy-ch-field-hint" style={{ marginBottom: 8 }}>
+                {COPY.balance.versionMissingHint}
+              </div>
+            )}
+
+            {(summary.restoreActionId || summary.canRestore || summary.consoleDrained) && (
+              <div
+                style={{
+                  marginTop: 10,
+                  paddingTop: 10,
+                  borderTop: "1px solid var(--jy-rule-soft)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 13, fontWeight: 500 }}>{COPY.balance.restoreSectionTitle}</span>
+                  <StatusTag level={summary.canRestore ? "good" : "warn"}>
+                    {summary.canRestore ? COPY.balance.canRestoreTag : COPY.balance.retestNeededTag}
+                  </StatusTag>
+                </div>
+                {summary.restoreActionId && (
+                  <div className="jy-ch-sub" style={{ maxWidth: "100%" }}>
+                    {COPY.balance.restoreActionLabel}：<span className="jy-ch-model">{summary.restoreActionId}</span>
+                  </div>
+                )}
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  {summary.restoreActionId && (
+                    <Button
+                      size="small"
+                      loading={retestingRestore}
+                      disabled={retestingRestore || probing}
+                      onClick={() => void handleRestoreRetest()}
+                    >
+                      {retestingRestore ? COPY.balance.runningRetestBtn : COPY.balance.runRetestBtn}
+                    </Button>
+                  )}
+                  {onRequestAction && (
+                    <Button
+                      size="small"
+                      type="primary"
+                      ghost
+                      onClick={() =>
+                        onRequestAction({
+                          action: "restore",
+                          channelId: summary.channelId,
+                          titleHint: `${summary.name}（#${summary.channelId}）`,
+                        })
+                      }
+                    >
+                      {COPY.balance.manualRestoreBtn}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
 
           {/* 已监测模型拆解 */}
           <div className="jy-ch-drawer-sec">
@@ -500,17 +756,19 @@ export function ChannelHealthDetailDrawer({
               )}
             </div>
 
-            <div style={{ marginTop: 16, paddingTop: 12, borderTop: "1px solid var(--jy-rule-soft)" }}>
-              <Popconfirm
-                title={COPY.drawer.removeConfirmTitle}
-                description={COPY.drawer.removeConfirmDesc}
-                onConfirm={handleRemoveFromWatchlist}
-              >
-                <Button danger type="text" size="small" disabled={savingConfig} style={{ paddingInline: 0 }}>
-                  {COPY.drawer.removeBtn}
-                </Button>
-              </Popconfirm>
-            </div>
+            {summary.monitored !== false && (
+              <div style={{ marginTop: 16, paddingTop: 12, borderTop: "1px solid var(--jy-rule-soft)" }}>
+                <Popconfirm
+                  title={COPY.drawer.removeConfirmTitle}
+                  description={COPY.drawer.removeConfirmDesc}
+                  onConfirm={handleRemoveFromWatchlist}
+                >
+                  <Button danger type="text" size="small" disabled={savingConfig} style={{ paddingInline: 0 }}>
+                    {COPY.drawer.removeBtn}
+                  </Button>
+                </Popconfirm>
+              </div>
+            )}
           </div>
         </div>
       )}
