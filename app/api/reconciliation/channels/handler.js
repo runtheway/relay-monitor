@@ -31,7 +31,7 @@ export async function handleChannelProfitRequest(request, rt, operation) {
       : operation === "select-key" ? await module.selectKey({ ownStationId, channelId: body.channelId, upstreamStationId: body.upstreamStationId ?? null, tokenId: body.tokenId,
         ...(body.changeMode !== undefined && { changeMode: body.changeMode }), ...(body.effectiveAtMs !== undefined && { effectiveAtMs: body.effectiveAtMs }),
         ...(body.expectedRuleId !== undefined && { expectedRuleId: body.expectedRuleId }) })
-      : await module.stop({ ownStationId, channelIds: body.channelIds });
+      : await module.stop({ ownStationId, channelIds: body.channelIds, ...(body.expectedRuleId !== undefined && { expectedRuleId: body.expectedRuleId }) });
     return Response.json(result);
   } catch (error) {
     // 原文可能回显令牌：脱敏以后再给（和接入向导的接口一个做法）

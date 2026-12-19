@@ -1,5 +1,5 @@
 // 对账深模块：把窗口、上游取数、本站收费、快照和告警收敛在一个 Interface 后。
-import { ACCOUNTING_POLICY, currentAccountingRules, relatedAccountingRules, accountingBasis, matchesAccountingBasis, calculationFromAmounts, CALCULATION_BLOCKERS, rotationBlocksWindow, accountingWindow, keyIssueBlocksWindow, sub2KeyDayAttributions, sub2DayUnattributed, RELEASED_ROTATION_ISSUE } from "../lib/reconciliation-accounting.js";
+import { ACCOUNTING_POLICY, currentAccountingRules, relatedAccountingRules, accountingBasis, matchesAccountingBasis, calculationFromAmounts, CALCULATION_BLOCKERS, rotationBlocksWindow, accountingWindow, keyIssueBlocksWindow, sub2KeyDayAttributions, sub2DayUnattributed, RELEASED_ROTATION_ISSUE, releasedRotationSince } from "../lib/reconciliation-accounting.js";
 import { OWN_LOG_SLOT_MS, hasCurrentAdminClassification, resoldAdminKeyBasis } from "../lib/own-log-bucket.js";
 import { OWN_LOAD } from "../lib/own-load.js";
 import { createAutoVerifier } from "./upstream-auto-verify.js";
@@ -38,7 +38,7 @@ import {
 import { OWN_STATION_UNSET, UPSTREAM_GONE } from "../lib/format.js";
 import { CONSUME_LOG_LOOKBACK_MS, applyConsumeLogReading, consumeLogOffOverlap, consumeLogStillOff } from "../lib/consume-log.js";
 import { errorText, ownStationErrorCode } from "../lib/error-copy.js";
-import { ReconciliationRepository, copySegment, reconciliationOwnerRuleState, reconciliationOwnerScope, normalizeConfirmedHistoryOptions, regroupInTransaction, serializeReconciliationWrite } from "./reconciliation-repository.js";
+import { ReconciliationRepository, copySegment, reconciliationOwnerRuleState, reconciliationOwnerScope, normalizeConfirmedHistoryOptions, regroupInTransaction, detachRuleChannels, serializeReconciliationWrite } from "./reconciliation-repository.js";
 import { workflowAction } from "../lib/workflow-actions.js";
 import { markOptionUnreadableSeen, notifyOptionUnreadable, notifyReconciliationHealth, optionAlertKey } from "./reconciliation-notify.js";
 import { ERROR_SPEC, OwnLogStore } from "./own-log-store.js";
@@ -1078,7 +1078,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const stationRules = enabled.filter((rule) => rule.ownStationId === ownStationId);
       if (!isActiveOwnStation(station) || station.type !== "newapi") continue;
       if (!keyAgentConfigOf(station)) {
-        for (const rule of stationRules.filter((rule) => rule.keyVerification)) {
+        for (const rule of stationRules.filter((rule) => rule.keyVerification || rule.keyIssue)) {
           if (!keyIssues.has(rule.id)) keyIssues.set(rule.id, issueFor(rule, "SOURCE_BINDING_UNCONFIRMED"));
           byOwnStation.add(ownStationId);
         }
@@ -1169,7 +1169,8 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         } catch (error) {
           const denied = channelIds.find((id) => revealUpstreamByChannel.has(id));
           const unmatched = channelIds.find((id) => unmatchedChannelIds.has(id));
-          const code = denied != null ? "KEY_INVALID_OR_DENIED" : unmatched != null ? "CHANNEL_KEY_UNMATCHED" : "SOURCE_BINDING_UNCONFIRMED";
+          const code = denied != null ? "KEY_INVALID_OR_DENIED" : unmatched != null ? "CHANNEL_KEY_UNMATCHED"
+            : error.code === "COST_COVERAGE_UNKNOWN" ? error.code : "SOURCE_BINDING_UNCONFIRMED";
           const previous = openIssue(rule);
           const incomplete = (channelIds.length > 1 || previous?.moves?.length > 1)
             && channelIds.some((id) => !channelKeyRef(identified.channels.find((item) => Number(item.channelId) === id)));
@@ -1268,7 +1269,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     if (!group.canonicalKey) return null;
     const sameSource = all.filter((rule) => rule.ownStationId === group.ownStationId && rule.ownSource?.namespaceKey === group.ownSource?.namespaceKey);
     const peers = sameSource.filter((rule) => rule.canonicalKey === group.canonicalKey);
-    if (sameSource.some((rule) => rule.keyIssue?.code === RELEASED_ROTATION_ISSUE && rule.channels.some(({ channelId }) =>
+    if (sameSource.some((rule) => rule.rotationEndMs != null && rule.channels.some(({ channelId }) =>
       group.channels.some((channel) => channel.channelId === channelId)
       && !sameSource.some((active) => active.enabled && !active.archivedAt && active.rotationStartMs >= rule.rotationEndMs
         && active.channels.some((channel) => channel.channelId === channelId))))) return Date.now();
@@ -1293,9 +1294,6 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         return rule;
       });
       if (stopped.length) {
-        if (archiveSuccessorsAt == null && stopped.some((rule) => rotationBlocksWindow(rule, { endMs: Infinity }))) {
-          throw codedError("KEY_ROTATION_TIME_INVALID", "请先确认停算前的换 Key 时间");
-        }
         const now = Date.now();
         rotationAtMs ??= effectiveAtMs ?? now;
         if (!Number.isSafeInteger(rotationAtMs) || rotationAtMs > now || (archiveSuccessorsAt == null && stopped.some((rule) => rotationAtMs < rule.archivedAtMs))) {
@@ -1317,12 +1315,14 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         const reused = archiveSuccessorsAt == null ? accounting.filter((rule) => archivedPeers.has(rule.id) && !ids.has(rule.id)
           && rule.rotationEndMs == null && rule.accountingScope.costRuleId === rule.id
           && rule.archivedAtMs <= rotationAtMs && rotationAtMs < shiftedDayStartInTz(rule.archivedAtMs, 1, rule.timezone)) : [];
-        if (reused.some((rule) => rotationBlocksWindow(rule, { endMs: Infinity }))) {
+        stopped = [...stopped, ...reused];
+        if (effectiveAtMs != null && archiveSuccessorsAt == null && stopped.some((rule) => rotationBlocksWindow(rule, { endMs: Infinity }))) {
           throw codedError("KEY_ROTATION_TIME_INVALID", "请先确认停算前的换 Key 时间");
         }
-        stopped = [...stopped, ...reused];
       }
-      const stoppedPredecessors = stopped.map((rule) => ({ id: rule.id, endMs: Math.min(rotationAtMs, shiftedDayStartInTz(rule.archivedAtMs, 1, rule.timezone)) }));
+      const stoppedPredecessors = stopped.map((rule) => ({ id: rule.id,
+        endMs: Math.min(rotationAtMs, shiftedDayStartInTz(rule.archivedAtMs, 1, rule.timezone)),
+        releasedSinceMs: archiveSuccessorsAt == null ? releasedRotationSince(rule.keyIssue) : null }));
       for (const rule of stopped) invalidated.add(rule.id);
       groups = groups.map((group) => {
         const prior = all.filter((rule) => rule.canonicalKey === group.canonicalKey && rule.keyNameHistory?.[group.canonicalKey])
@@ -1396,7 +1396,6 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const candidatePeers = affectedPeers(await repository.listRules({ includeArchived: true }), before);
       const identified = candidatePeers.length ? await identifyKeyBindings(rt, own, { fresh: true,
         requiredChannelIds: candidatePeers.flatMap((peer) => peer.channels.map((channel) => channel.channelId)) }) : null;
-      const releasedSince = (issue) => Math.min(issue.sinceMs, issue.lastConfirmedAtMs ?? Infinity);
       const release = () => repository.bindingTransaction(async (tx) => {
         const rules = await tx.listRules({ includeArchived: true, lockOwnStationId: own.id });
         const rule = rules.find((item) => item.id === expectedRuleId);
@@ -1409,14 +1408,14 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         }
         const byChannel = new Map((identified?.channels ?? []).map((channel) => [Number(channel.channelId), channelKeyRef(channel)]));
         const now = Date.now(), stoppedEnd = Math.min(now, shiftedDayStartInTz(rule.archivedAtMs, 1, rule.timezone));
-        if (!await tx.closeStoppedRotation(rule.id, stoppedEnd, { releasedSinceMs: releasedSince(rule.keyIssue) })) throw staleScope();
+        if (!await tx.closeStoppedRotation(rule.id, stoppedEnd, { releasedSinceMs: releasedRotationSince(rule.keyIssue) })) throw staleScope();
         const changed = [rule.id];
         for (const peer of peers) {
           const refs = peer.channels.map((channel) => byChannel.get(channel.channelId));
           if (refs.some((ref) => !ref)) throw codedError("SOURCE_BINDING_UNCONFIRMED", issueText("SOURCE_BINDING_UNCONFIRMED"));
           if (refs.some((ref) => ref.stationId !== peer.upstreamStationId || Number(ref.tokenId) !== peer.tokenId)) continue;
           const initialRatio = (await tx.listSegments(peer.id)).at(-1)?.ratio ?? null;
-          if (!await tx.archiveRule(peer.id, { now }) || !await tx.closeStoppedRotation(peer.id, now, { releasedSinceMs: releasedSince(peer.keyIssue) })) throw staleScope();
+          if (!await tx.archiveRule(peer.id, { now }) || !await tx.closeStoppedRotation(peer.id, now, { releasedSinceMs: releasedRotationSince(peer.keyIssue) })) throw staleScope();
           const next = await tx.createRule({ ...peer, initialRatio }, { rotationStartMs: now });
           try {
             assertChannelKeyScope(identified, refs[0], peer.channels.map((channel) => channel.channelId));
@@ -4942,12 +4941,20 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     listRecentlyArchivedRules: (sinceMs, options) => repository.listRecentlyArchivedRules(sinceMs, options),
     addChannelOptouts: (ownStationId, channelIds, atMs) => repository.addChannelOptouts(ownStationId, channelIds, atMs),
     removeChannelOptouts: (ownStationId, channelIds) => repository.removeChannelOptouts(ownStationId, channelIds),
-    async archiveRule(id, { optout = false } = {}) {
+    async archiveRule(id, { optout = false, channelIds = null } = {}) {
       return serializeWrite(async () => {
         const rule = await repository.getRule(id);
         if (!rule) throw ruleNotFound();
+        if (channelIds?.some((channelId) => !rule.channels.some((channel) => channel.channelId === channelId))) throw staleScope();
         const billingSource = billingSourceState();
         const ok = await withObservationSourceLock(rule, currentSourceCredential(rule), async () => {
+          if (channelIds && channelIds.length < rule.channels.length) {
+            const nextId = await repository.bindingTransaction((tx) => detachRuleChannels(tx, rule, channelIds, Date.now()));
+            clearBillingResults(id);
+            clearBillingResults(nextId);
+            rt._reconciliationPollKick?.();
+            return true;
+          }
           if (!isScopedBillingPolicy(rule.billingPolicy)) {
             const archived = await repository.archiveRule(id, { optout });
             if (archived) clearBillingResults(id);
@@ -4962,7 +4969,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         }, billingSource);
         if (ok === STALE_SCOPE) throw staleScope();
         if (!ok) throw ruleNotFound();
-        return { ruleId: rule.id, tokenName: rule.tokenName, fixedGroup: rule.fixedGroup, releasedChannelCount: rule.channels.length };
+        return { ruleId: rule.id, tokenName: rule.tokenName, fixedGroup: rule.fixedGroup, releasedChannelCount: channelIds?.length ?? rule.channels.length };
       });
     },
     // 重新打开昨天或今天解绑的绑定（撤销解绑，k 规格 §二.1）：取消归档、重新占 Key 和渠道的唯一键、清「用户停的」记号，一个仓库事务；

@@ -126,13 +126,12 @@ test("start：预览或确认没做成的组写进 failed（带码和原因）�
   await assert.rejects(f.module.start({ ownStationId: "own", channelIds: [999] }), { code: "CHANNEL_SOURCE_CHANGED" });
 });
 
-test("stop：这几个渠道所在的绑定整条归档（同一把 Key 的渠道一起停）并记「用户停的」；没在算的渠道只记「用户不要算」", async () => {
+test("stop：只传递选中渠道，未绑定的渠道只记「用户不要算」", async () => {
   const f = fixture({ channels: [1, 2, 3, 4], rules: [running("r-a", [1, 2]), running("r-b", [3])], identified: [] });
   const result = await f.module.stop({ ownStationId: "own", channelIds: [2, 4] });
-  assert.deepEqual(f.calls.archived, [["r-a", { optout: true }]], "停渠道 2：整条 r-a 归档，同一把 Key 的渠道 1 一起停");
-  assert.deepEqual(result, { stopped: [{ ruleId: "r-a", channelIds: [1, 2] }], optedOut: [4] });
+  assert.deepEqual(f.calls.archived, [["r-a", { optout: true, channelIds: [2] }]], "只解绑渠道 2");
+  assert.deepEqual(result, { stopped: [{ ruleId: "r-a", channelIds: [2] }], optedOut: [4] });
   assert.deepEqual(f.calls.optoutAdded, [["own", [4]]], "没在算的渠道 4（比如第 3 步取消勾的）只记不要算");
-  assert.deepEqual(f.state.rules.map((rule) => rule.id), ["r-b"], "别的绑定不动");
   await assert.rejects(f.module.stop({ ownStationId: "own", channelIds: [] }), { code: "CHANNEL_REQUIRED" });
   await assert.rejects(f.module.stop({ ownStationId: "nope", channelIds: [1] }), { code: "OWN_STATION_UNSET" });
 });

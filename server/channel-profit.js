@@ -5,7 +5,7 @@
 //   - 认出每个渠道现在用的是哪把 Key：server/key-agent-identify.js（K2a）；
 //   - 开始：同一个自营站点里用同一把 Key 的渠道连成一组（3.3），每组走接入向导已有的「预览 + 确认」（server/channel-onboarding.js
 //     的 probeBatch / connectBatch，它自己按 canonical key 合并同一把 Key 的渠道、建或追加绑定、核对预览依据）；
-//   - 停止：归档这条绑定，同一个事务把它的渠道记成「用户停的」（reconciliation_channel_optout），以后不自动开始。
+//   - 停止：只有选中的渠道记入 reconciliation_channel_optout，其他渠道沿用原 Key。
 // 没装读取服务、或者渠道的 Key 认不出（不在已加的上游里、打码撞了又没有 api_key:reveal 权限），不能开始（K-9），没有「指定 Key」。
 import { selectOwnStation } from "./stations.js";
 import { ambiguousKeyChannels, channelKeyRef } from "../lib/channel-key-binding.js";
@@ -165,21 +165,18 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
     const catalogue = onboarding()?.getSourceCatalogue?.();
     if (catalogue?.ownSource?.stationId !== ownStationId || catalogue.stale) return { ok: false, code: "CHANNEL_CATALOGUE_STALE" };
     const { rules, ruleOf } = await channelRules(ownStationId);
-    const stopped = (await reconciliation().listRules({ includeArchived: true })).filter((rule) => rule.ownStationId === ownStationId
-      && rule.ownSource?.namespaceKey === catalogue.ownSource.namespaceKey
-      && rule.archivedAt && rule.rotationEndMs == null && rule.keyIssue?.code === "KEY_ROTATION_TIME_REQUIRED");
     const upstreams = rt.store.list({ includeUnmonitored: true }).filter((station) => !station.isOwn && !station.archivedAt && BILLING_TYPES.has(station.type));
     // 抽屉要的：每个渠道绑在哪个上游、哪把 Key（名、分组）、从哪天绑的；还没绑的渠道带它自己的地址和地址对得上的上游。
     // Key 和当前倍率共用现有的 5 分钟目录缓存；顶部手动刷新时才跳过缓存，每个上游只读一次。
     const tokensOf = new Map();
-    await Promise.all([...new Set([...rules, ...stopped].map((rule) => rule.upstreamStationId))].map(async (id) => tokensOf.set(id, await reconciliation().upstreamTokens(id, { force }))));
+    await Promise.all([...new Set(rules.map((rule) => rule.upstreamStationId))].map(async (id) => tokensOf.set(id, await reconciliation().upstreamTokens(id, { force }))));
     const channels = catalogue.channels.filter((channel) => !channel.missing).map((channel) => {
-      const rule = ruleOf.get(Number(channel.id)) || stopped.find((item) => item.channels.some(({ channelId }) => Number(channelId) === Number(channel.id))) || null;
+      const rule = ruleOf.get(Number(channel.id));
       const start = rule ? reconciliationAccountingStart(rule) : null;
       const token = tokensOf.get(rule?.upstreamStationId)?.find((token) => Number(token.id) === Number(rule?.tokenId));
       const issue = rule?.keyIssue;
-      const rotation = issue?.code === "KEY_ROTATION_TIME_REQUIRED" && (rule.archivedAt || Number(issue.channelId) === Number(channel.id))
-        ? { upstreamStationId: issue.upstreamStationId, tokenId: issue.tokenId, lastConfirmedAtMs: issue.lastConfirmedAtMs ?? null, observedByMs: issue.observedByMs ?? null, ...(issue.multipleChanges ? { multipleChanges: true } : {}), ...(rule.archivedAt ? { stopped: true, channelId: issue.channelId } : {}) } : null;
+      const rotation = issue?.code === "KEY_ROTATION_TIME_REQUIRED" && Number(issue.channelId) === Number(channel.id)
+        ? { upstreamStationId: issue.upstreamStationId, tokenId: issue.tokenId, lastConfirmedAtMs: issue.lastConfirmedAtMs ?? null, observedByMs: issue.observedByMs ?? null, ...(issue.multipleChanges ? { multipleChanges: true } : {}) } : null;
       return { channelId: Number(channel.id), name: channel.name, address: hostOf(channel.baseUrl), enabled: Number(channel.status) === 1, ruleId: rule?.id ?? null, upstreamStationId: rule?.upstreamStationId ?? null,
         ...(rotation && { rotation }),
         tokenId: rule?.tokenId ?? null, tokenName: rule?.tokenName ?? null,
@@ -291,11 +288,9 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
     return { started: result.started };
   }
 
-  // 停止算利润：这几个渠道所在的绑定整条归档（同一把 Key 的渠道一起停，一个勾），同一个事务把它的渠道记成「用户停的」；
-  // 没在算的渠道（第 3 步里取消勾的）只记「用户不要算」。已经算出来的日子留着，以后可以再点「开始算利润」
   function stop(input) { return serialized(input?.ownStationId, () => stopNow(input)); }
   const MAX_STOP_CHANNELS = 1000;
-  async function stopNow({ ownStationId, channelIds }) {
+  async function stopNow({ ownStationId, channelIds, expectedRuleId }) {
     ownStationOf(ownStationId);
     const ids = [...new Set((Array.isArray(channelIds) ? channelIds : []).map(Number))];
     if (!ids.length || ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) throw codedError("CHANNEL_REQUIRED", "请至少选一个渠道");
@@ -309,11 +304,20 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
     }
     if (ids.some((id) => !known.has(id))) throw codedError("CHANNEL_SOURCE_CHANGED", "选的渠道在自营站点里找不到了，请刷新渠道列表后重新选");
     const covered = new Set(), stopped = [];
-    for (const rule of rules.filter((item) => item.channels.some((channel) => ids.includes(Number(channel.channelId))))) {
-      // 别处刚好也停了这条（同时点两次）：已经停了，当成功，接着处理后面的
-      try { await reconciliation().archiveRule(rule.id, { optout: true }); } catch (error) { if (error?.code !== "RULE_NOT_FOUND") throw error; }
-      for (const channel of rule.channels) covered.add(Number(channel.channelId));
-      stopped.push({ ruleId: rule.id, channelIds: rule.channels.map((channel) => Number(channel.channelId)) });
+    if (expectedRuleId != null && (ids.length !== 1 || !rules.some((rule) => rule.id === expectedRuleId
+      && rule.channels.some((channel) => Number(channel.channelId) === ids[0])))) {
+      throw codedError("STALE_SCOPE", "渠道绑定已变化，请刷新后重新确认");
+    }
+    for (const rule of rules) {
+      const selected = rule.channels.map((channel) => Number(channel.channelId)).filter((id) => ids.includes(id));
+      if (!selected.length) continue;
+      try {
+        await reconciliation().archiveRule(rule.id, { optout: true, channelIds: selected });
+      } catch (error) {
+        if (error?.code !== "RULE_NOT_FOUND") throw error;
+      }
+      for (const id of selected) covered.add(id);
+      stopped.push({ ruleId: rule.id, channelIds: selected });
     }
     const optedOut = ids.filter((id) => !covered.has(id));
     if (optedOut.length) await reconciliation().addChannelOptouts(ownStationId, optedOut, Date.now());

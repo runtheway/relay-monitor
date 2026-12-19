@@ -141,7 +141,14 @@ test("同时点两次开始只建一条绑定；同时停止不报错、每个�
   const stops = await Promise.allSettled([f.profit.stop({ ownStationId: f.own.id, channelIds: [1] }), f.profit.stop({ ownStationId: f.own.id, channelIds: [3] })]);
   assert.ok(stops.every((item) => item.status === "fulfilled"), JSON.stringify(stops.map((item) => item.reason?.code)));
   const optouts = (await f.rt.reconciliation.listChannelOptouts(f.own.id)).map((row) => row.channelId);
-  assert.deepEqual([...optouts].sort(), [1, 2, 3]);
+  assert.deepEqual([...optouts].sort(), [1, 3]);
+  const [remaining] = await f.rt.reconciliation.listRules();
+  assert.deepEqual(remaining.channels.map((channel) => channel.channelId), [2]);
+  assert.equal(remaining.tokenId, 9);
+  await f.round("2026-10-10T10:10:00");
+  const refreshed = await f.repository.getRule(remaining.id);
+  assert.deepEqual(refreshed.channels.map((channel) => channel.channelId), [2]);
+  assert.equal(refreshed.keyIssue.code, "COST_COVERAGE_UNKNOWN");
 });
 
 for (const upstreamType of ["newapi", "sub2api"]) {
@@ -912,7 +919,8 @@ test("停算后仍能确认未决的历史交接，确认前不结错账，确�
   await f.round("2026-10-12T09:00:00");
   assert.equal(f.costOn("2026-10-11").length, 0);
   const options = await f.profit.options(f.own.id);
-  assert.equal(options.channels.find((item) => item.channelId === 1).rotation.tokenId, 20);
+  const stopped = options.channels.find((item) => item.channelId === 1);
+  assert.deepEqual([stopped.ruleId, stopped.upstreamStationId, stopped.rotation], [null, null, undefined]);
   const cut = SH("2026-10-11T08:30:00");
   const result = await f.profit.selectKey({ ownStationId: f.own.id, channelId: 1, upstreamStationId: f.supplier.id, tokenId: 20,
     expectedRuleId: rule.id, changeMode: "rotate", effectiveAtMs: cut });
@@ -2684,7 +2692,7 @@ test("同日停算原组后只恢复一个渠道，交接日前后 Key 成本均
   await f.profit.start({ ownStationId: f.own.id, channelIds: [1] });
   const [old] = await f.rt.reconciliation.listRules();
   await f.round("2026-10-11T10:00:00");
-  await f.profit.stop({ ownStationId: f.own.id, channelIds: [1] });
+  await f.profit.stop({ ownStationId: f.own.id, channelIds: [1, 2] });
   f.channelKey[2] = null;
   await f.at("2026-10-11T15:00:00");
   const resumed = await f.profit.start({ ownStationId: f.own.id, channelIds: [1] });
@@ -2728,13 +2736,13 @@ for (const scenario of ["连续变化", "停算后再换", "目标已有绑定",
       await f.round("2026-10-11T12:00:00");
       assert.equal((await f.repository.getRule(old.id)).keyIssue.multipleChanges, true);
     }
-    await f.profit.stop({ ownStationId: f.own.id, channelIds: [1] });
+    await f.profit.stop({ ownStationId: f.own.id, channelIds: [1, 2] });
     if (scenario === "停算后再换") f.channelKey[1] = 11;
     await f.at("2026-10-12T10:00:00");
     const opts = await f.profit.options(f.own.id);
     for (const id of [1, 2]) {
       const member = opts.channels.find((channel) => channel.channelId === id);
-      assert.deepEqual([member.ruleId, member.rotation?.stopped, member.rotation?.channelId], [old.id, true, 1]);
+      assert.deepEqual([member.ruleId, member.upstreamStationId, member.rotation], [null, null, undefined]);
     }
     const channelId = scenario === "同组另一渠道" ? 2 : 1;
     const call = () => f.profit.selectKey({ ownStationId: f.own.id, channelId, changeMode: "release", expectedRuleId: old.id });

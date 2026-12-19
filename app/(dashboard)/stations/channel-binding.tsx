@@ -16,7 +16,7 @@ export type ChannelOption = {
   channelId: number; name: string; address: string; enabled: boolean; ruleId: string | null; upstreamStationId: string | null; tokenId: number | null; tokenName: string | null;
   tokenGroup: string | null; sinceDay: string | null; suggestedUpstreamId: string | null;
   tokenRatio?: number | null; tokenRatioReadAt?: number | null;
-  rotation?: { upstreamStationId: string; tokenId: number; lastConfirmedAtMs: number | null; observedByMs: number | null; multipleChanges?: boolean; stopped?: boolean; channelId?: number };
+  rotation?: { upstreamStationId: string; tokenId: number; lastConfirmedAtMs: number | null; observedByMs: number | null; multipleChanges?: boolean };
 };
 export type ChannelOptions = { ok: true; channels: ChannelOption[]; upstreams: { id: string; name: string }[] } | { ok: false; code: string };
 
@@ -66,8 +66,8 @@ export function ChannelsDrawer({ upstream, channels, purchaseRate, tz, onClose, 
           <div className="jy-channels-cards__bottom">
             <span className="jy-caption">{channel.sinceDay ? `${C.cols.since} ${formatDayKey(channel.sinceDay, tz)}` : ""}</span>
             <span className="jy-channels-cards__actions">
-              <Button type="link" size="small" aria-label={`${channel.rotation?.stopped ? C.swapModal.review : C.swap} ${channel.name}`} onClick={() => onSwap(channel)}>{channel.rotation?.stopped ? C.swapModal.review : C.swap}</Button>
-              {!channel.rotation?.stopped && <Button type="link" size="small" aria-label={`${C.unbind} ${channel.name}`} onClick={() => onUnbind(channel)}>{C.unbind}</Button>}
+              <Button type="link" size="small" aria-label={`${C.swap} ${channel.name}`} onClick={() => onSwap(channel)}>{C.swap}</Button>
+              <Button type="link" size="small" aria-label={`${C.unbind} ${channel.name}`} onClick={() => onUnbind(channel)}>{C.unbind}</Button>
             </span>
           </div>
         </li>)}
@@ -82,8 +82,8 @@ export function ChannelsDrawer({ upstream, channels, purchaseRate, tz, onClose, 
               <td><span>{channel.tokenName ? C.keyOf(channel.tokenName, channel.tokenGroup) : ""}</span><KeyRatio channel={channel} purchaseRate={purchaseRate} tz={tz} /></td>
               <td>{channel.sinceDay ? formatDayKey(channel.sinceDay, tz) : ""}</td>
               <td className="r">
-                <Button type="link" size="small" aria-label={`${channel.rotation?.stopped ? C.swapModal.review : C.swap} ${channel.name}`} onClick={() => onSwap(channel)}>{channel.rotation?.stopped ? C.swapModal.review : C.swap}</Button>
-                {!channel.rotation?.stopped && <Button type="link" size="small" aria-label={`${C.unbind} ${channel.name}`} onClick={() => onUnbind(channel)}>{C.unbind}</Button>}
+                <Button type="link" size="small" aria-label={`${C.swap} ${channel.name}`} onClick={() => onSwap(channel)}>{C.swap}</Button>
+                <Button type="link" size="small" aria-label={`${C.unbind} ${channel.name}`} onClick={() => onUnbind(channel)}>{C.unbind}</Button>
               </td>
             </tr>)}
           </tbody>
@@ -223,7 +223,7 @@ export function SwapKeyModal({ channel, upstream, ownStationId, options, tz, onC
   const { message } = App.useApp();
   const rotation = channel?.rotation;
   const [targetId, setTargetId] = useState(rotation?.upstreamStationId || channel?.upstreamStationId || upstream?.id);
-  const [changeMode, setChangeMode] = useState<"rotate" | "correct" | "release">(rotation?.stopped && rotation.multipleChanges ? "release" : "rotate");
+  const [changeMode, setChangeMode] = useState<"rotate" | "correct">("rotate");
   const [openedAt] = useState(() => Math.floor(Date.now() / 1000) * 1000);
   const [wall, setWall] = useState(() => rotation ? "" : rotationWallTime(openedAt, tz));
   const [fold, setFold] = useState<number | null>(openedAt);
@@ -234,12 +234,11 @@ export function SwapKeyModal({ channel, upstream, ownStationId, options, tz, onC
   const [failed, setFailed] = useState(false);
   const [saving, setSaving] = useState(false);
   const M = CHANNEL_BINDING.swapModal;
-  const releasing = changeMode === "release";
   const timeError = changeMode !== "rotate" ? null : rotation?.multipleChanges ? "待确认期间换过多次 Key，无法用一个时间分清费用。受影响的账单暂不计入利润。" : !wall ? M.required : !instants.length ? M.invalid
     : effectiveAtMs == null ? "这个钟点出现两次，请选择实际使用的时区偏移。" : effectiveAtMs > Date.now() ? M.future
     : (rotation?.lastConfirmedAtMs != null && effectiveAtMs < rotation.lastConfirmedAtMs) || (rotation?.observedByMs != null && effectiveAtMs > rotation.observedByMs) ? M.outOfRange : null;
   useEffect(() => {
-    if (!channel || !targetId || releasing) return;
+    if (!channel || !targetId) return;
     let alive = true;
     setTokenId(null); setKeys(null); setFailed(false);
     loadKeyOptions(targetId, targetId === channel.upstreamStationId && !rotation?.multipleChanges ? channel.tokenId : null).then((loaded) => {
@@ -250,19 +249,18 @@ export function SwapKeyModal({ channel, upstream, ownStationId, options, tz, onC
       } else if (loaded.usable === 1) setTokenId(loaded.options[0].value);
     }).catch(() => { if (alive) { setKeys(null); setFailed(true); } });
     return () => { alive = false; };
-  }, [channel, targetId, rotation, releasing]);
-  const rotationChannelId = rotation?.channelId ?? channel?.channelId;
-  const idleHint = useKeyIdleHint(ownStationId, rotationChannelId, targetId, releasing ? null : tokenId);
+  }, [channel, targetId, rotation]);
+  const idleHint = useKeyIdleHint(ownStationId, channel?.channelId, targetId, tokenId);
   if (!channel || !upstream) return null;
   const upstreams = options?.ok ? options.upstreams : [upstream];
   const submit = async () => {
-    if (!channel.ruleId || (!releasing && (!targetId || !tokenId || timeError))) return;
+    if (!channel.ruleId || !targetId || !tokenId || timeError) return;
     setSaving(true);
     try {
-      await api("/api/reconciliation/channels/select-key", { body: { ownStationId, channelId: releasing ? channel.channelId : rotationChannelId, ...(!releasing && { upstreamStationId: targetId, tokenId }),
+      await api("/api/reconciliation/channels/select-key", { body: { ownStationId, channelId: channel.channelId, upstreamStationId: targetId, tokenId,
         changeMode, expectedRuleId: channel.ruleId, ...(changeMode === "rotate" && { effectiveAtMs }) } });
       const next = keys?.options.find((item) => item.value === tokenId)?.label.split(" · ")[0] ?? "";
-      message.success(releasing ? M.releaseDone : CHANNEL_BINDING.swapDone.plain(next));
+      message.success(CHANNEL_BINDING.swapDone.plain(next));
       onClose();
       await onDone();
     } catch (error: any) {
@@ -270,24 +268,23 @@ export function SwapKeyModal({ channel, upstream, ownStationId, options, tz, onC
       if (error?.code === "KEY_ROTATION_PLAN_CHANGED") { onClose(); await onDone(); }
     } finally { setSaving(false); }
   };
-  return <Modal open centered title={rotation?.stopped ? M.review : M.title} okText={releasing ? M.releaseOk : changeMode === "correct" ? M.correctOk : M.ok} cancelText={M.cancel} okButtonProps={{ disabled: !releasing && (tokenId == null || !!timeError), danger: changeMode !== "rotate" }} confirmLoading={saving} cancelButtonProps={{ disabled: saving }} onCancel={() => { if (!saving) onClose(); }} onOk={() => void submit()} width="min(520px, calc(100vw - 24px))" className="jy-swap-modal" destroyOnHidden>
-    <p className="jy-caption">{rotation?.stopped ? M.stoppedSub : M.sub(channel.name, upstreams.find((item) => item.id === channel.upstreamStationId)?.name || upstream.name)}</p>
+  return <Modal open centered title={M.title} okText={changeMode === "correct" ? M.correctOk : M.ok} cancelText={M.cancel} okButtonProps={{ disabled: tokenId == null || !!timeError, danger: changeMode !== "rotate" }} confirmLoading={saving} cancelButtonProps={{ disabled: saving }} onCancel={() => { if (!saving) onClose(); }} onOk={() => void submit()} width="min(520px, calc(100vw - 24px))" className="jy-swap-modal" destroyOnHidden>
+    <p className="jy-caption">{M.sub(channel.name, upstreams.find((item) => item.id === channel.upstreamStationId)?.name || upstream.name)}</p>
     <label className="jy-bind-label">{M.current}</label>
     <div className="jy-swap-current">{channel.tokenName ? CHANNEL_BINDING.keyOf(channel.tokenName, channel.tokenGroup) : ""}</div>
-    {!releasing && <>
-      <label className="jy-bind-label">{M.upstream}</label>
-      <Select aria-label={M.upstream} className="jy-bind-select" disabled={saving} value={targetId} onChange={(id) => { setTokenId(null); setKeys(null); setTargetId(id); }}
-        options={upstreams.map((item) => ({ value: item.id, label: item.name }))} />
-      <label className="jy-bind-label">{M.next}</label>
-      <KeySelect aria={M.next} placeholder={M.nextPlaceholder} value={tokenId} keys={keys} failed={failed} disabled={saving} onChange={setTokenId} />
-      {keys?.usable === 1 && tokenId != null ? <p className="jy-caption jy-bind-hint">{CHANNEL_BINDING.bindModal.onlyOne}</p> : null}
-      {idleHint && channel ? <p className="jy-caption jy-bind-hint jy-bind-hint-warn" role="status">{CHANNEL_BINDING.keyIdleHint(channel.name)}</p> : null}
-    </>}
+    <label className="jy-bind-label">{M.upstream}</label>
+    <Select aria-label={M.upstream} className="jy-bind-select" disabled={saving} value={targetId} onChange={(id) => { setTokenId(null); setKeys(null); setTargetId(id); }}
+      options={upstreams.map((item) => ({ value: item.id, label: item.name }))} />
+    <label className="jy-bind-label">{M.next}</label>
+    <KeySelect aria={M.next} placeholder={M.nextPlaceholder} value={tokenId} keys={keys} failed={failed} disabled={saving} onChange={setTokenId} />
+    {keys?.usable === 1 && tokenId != null ? <p className="jy-caption jy-bind-hint">{CHANNEL_BINDING.bindModal.onlyOne}</p> : null}
+    {idleHint && channel ? <p className="jy-caption jy-bind-hint jy-bind-hint-warn" role="status">{CHANNEL_BINDING.keyIdleHint(channel.name)}</p> : null}
     <label className="jy-bind-label">{M.mode}</label>
     <Radio.Group aria-label={M.mode} value={changeMode} disabled={saving} onChange={(event) => setChangeMode(event.target.value)}>
-      <Radio value="rotate">{M.rotate}</Radio>{rotation?.stopped ? <Radio value="release">{M.release}</Radio> : <Radio value="correct">{M.correct}</Radio>}
+      <Radio value="rotate">{M.rotate}</Radio>
+      <Radio value="correct">{M.correct}</Radio>
     </Radio.Group>
-    <p className="jy-caption jy-bind-hint">{releasing ? M.releaseHelp : changeMode === "rotate" ? M.rotationHelp : M.correctionHelp}</p>
+    <p className="jy-caption jy-bind-hint">{changeMode === "rotate" ? M.rotationHelp : M.correctionHelp}</p>
     {changeMode === "rotate" && <>
       <label className="jy-bind-label" htmlFor="jy-rotation-time">{M.effective}（{tz}）</label>
       <Input id="jy-rotation-time" type="datetime-local" step="0.001" value={wall} disabled={saving} onChange={(event) => { setWall(event.target.value); setFold(null); }}
@@ -314,7 +311,7 @@ export function UnbindModal({ channel, upstreamName, ownStationId, onClose, onDo
   const submit = async () => {
     setSaving(true);
     try {
-      await api("/api/reconciliation/channels/stop", { body: { ownStationId, channelIds: [channel.channelId] } });
+      await api("/api/reconciliation/channels/stop", { body: { ownStationId, channelIds: [channel.channelId], expectedRuleId: channel.ruleId } });
       message.success(CHANNEL_BINDING.done.unbound(channel.name));
       onClose();
       await onDone();

@@ -16,7 +16,7 @@ import { BILLING_CAPABILITY_IDENTITY_SCHEME, LEGACY_BILLING_CAPABILITY_IDENTITY_
 import { RECONCILIATION_BILLING_SOURCE, RECONCILIATION_CALCULATION_VERSION } from "../../lib/reconciliation-contract.js";
 import { ledgerEntryForSettlement } from "../../lib/reconciliation-ledger.js";
 import { reconciliationRuleEvidence, reconciliationScopeFingerprint, reconciliationSnapshotRecordIdentity } from "../../lib/reconciliation-snapshot.js";
-import { reconciliationOwnerRuleState, reconciliationOwnerScope } from "../reconciliation-repository.js";
+import { detachRuleChannels, reconciliationOwnerRuleState, reconciliationOwnerScope } from "../reconciliation-repository.js";
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
@@ -201,6 +201,41 @@ contract("regroup failure rolls back all source archives and partial destination
   }
   assert.equal((await repository.findChannelConflicts([fixture.channel(1)], { ownStationId: first.ownStationId }))[0].ruleId, first.id);
   assert.equal((await repository.findChannelConflicts([fixture.channel(2)], { ownStationId: second.ownStationId }))[0].ruleId, second.id);
+});
+
+contract("解绑共用 Key 的单条渠道，保留历史账单、其余渠道和原倍率，写入失败整体回滚", async ({ repository, fixture }) => {
+  const keep = fixture.channel(59), remove = fixture.channel(90);
+  const channel = await fixture.createRule({ billingPolicy: "immediate", canonicalKey: `shared-${fixture.tag}`, ownSource: fixture.ownSource(),
+    sourceBinding: { [keep]: "rev-59", [remove]: "rev-90" }, keyVerification: { source: "own_channel_keys", etag: "old" },
+    channels: [{ channelId: keep, name: "鳗鱼" }, { channelId: remove, name: "碎" }], initialRatio: 0.33 });
+  const window = { preset: "yesterday", timezone: "UTC", startMs: Date.UTC(2026, 0, 10), endMs: Date.UTC(2026, 0, 11) };
+  const [segment] = await repository.listSegments(channel.id), fingerprint = await fixture.fingerprint(channel.id);
+  const snapshot = billingSnapshot({ rule: channel, segment, fingerprint, window, generatedAt: "2026-01-11T01:00:00Z" });
+  assert.equal(await repository.saveSnapshotsForScope(channel.id, fingerprint, [], { ledger: settlement(snapshot) }), true);
+  const ledger = await repository.latestLedgerEntry(channel.id, window);
+  const cut = window.endMs + DAY, sinceMs = cut - HOUR;
+  await repository.markKeyIssue(channel.id, { code: "KEY_ROTATION_TIME_REQUIRED", channelId: remove, sinceMs });
+  const original = await repository.getRule(channel.id);
+  const detach = (tx) => detachRuleChannels(tx, original, [remove], cut);
+  await assert.rejects(repository.bindingTransaction(async (tx) => {
+    await detach(tx);
+    throw new Error("rollback");
+  }), /rollback/);
+  assert.deepEqual(await repository.getRule(channel.id), original);
+  assert.deepEqual(await repository.listChannelOptouts(channel.ownStationId), []);
+  const next = await repository.getRule(await repository.bindingTransaction(detach));
+  const archived = await repository.getRule(channel.id, { includeArchived: true });
+  assert.deepEqual(archived.channels, original.channels);
+  assert.deepEqual([archived.rotationEndMs, archived.keyIssue.code, archived.keyIssue.sinceMs], [cut, "KEY_ROTATION_UNRESOLVED", sinceMs]);
+  assert.deepEqual(await repository.latestLedgerEntry(channel.id, window), ledger);
+  assert.deepEqual([next.rotationStartMs, next.upstreamStationId, next.tokenId, next.canonicalKey], [cut, original.upstreamStationId, original.tokenId, original.canonicalKey]);
+  assert.deepEqual(next.channels.map((item) => item.channelId), [keep]);
+  assert.deepEqual(next.sourceBinding, { [keep]: "rev-59" });
+  assert.ok(!next.keyVerification);
+  assert.equal(next.keyIssue.code, "SOURCE_BINDING_UNCONFIRMED");
+  assert.equal((await repository.listSegments(next.id))[0].ratio, 0.33);
+  assert.deepEqual((await repository.listChannelOptouts(channel.ownStationId)).map((row) => row.channelId), [remove]);
+  await repository.removeChannelOptouts(channel.ownStationId, [remove]);
 });
 
 contract("rotation keeps old ledger and source, starts a fresh rule at the cut, and preserves both ends across another rotation", async ({ repository, fixture }) => {

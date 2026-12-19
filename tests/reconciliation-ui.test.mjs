@@ -3325,10 +3325,10 @@ test("上游资源：抽屉里「解绑」先弹确认框，写清楚不再挂�
   const drawer = page.getByRole("dialog", { name: /主力上游的渠道/ }); await drawer.waitFor();
   await drawer.getByRole("button", { name: "解绑 高速 A", exact: true }).click();
   const confirm = page.getByRole("dialog", { name: "解绑「高速 A」？", exact: true });
-  await confirm.getByText("解绑后，「高速 A」不再挂在主力上游下面；今天的数照样算完，以前的数都留着。以后可以再绑。", { exact: true }).waitFor();
+  await confirm.getByText("只从主力上游解绑「高速 A」。其他渠道保留原绑定，已结账单不变。", { exact: true }).waitFor();
   await confirm.getByRole("button", { name: "解绑", exact: true }).click();
   for (let i = 0; i < 60 && !stops.length; i++) await page.waitForTimeout(100);
-  assert.deepEqual(stops[0], { ownStationId: "own", channelIds: [1] });
+  assert.deepEqual(stops[0], { ownStationId: "own", channelIds: [1], expectedRuleId: "r1" });
   await drawer.getByText("这个上游下还没有渠道", { exact: true }).waitFor();
 });
 

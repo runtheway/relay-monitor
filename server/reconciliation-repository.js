@@ -1,4 +1,4 @@
-import { RELEASED_ROTATION_ISSUE, keyIssueBlocksWindow } from "../lib/reconciliation-accounting.js";
+import { RELEASED_ROTATION_ISSUE, keyIssueBlocksWindow, releasedRotationSince } from "../lib/reconciliation-accounting.js";
 // 上游渠道对账的持久化层：只保存规则、聚合快照、告警状态和账单能力核验结果，绝不复制站点凭据。
 import { isCurrentReconciliationBillingContract, isLiveReconciliationPreset, normalizeSuccessfulResult, reconciliationAccountingStart, sameReconciliationWindow } from "../lib/reconciliation-contract.js";
 import { reconciliationScopeFingerprint, reconciliationSnapshotRecordPrefix } from "../lib/reconciliation-snapshot.js";
@@ -287,13 +287,26 @@ export function regroupRotationBoundary(previous, rotationAtMs = null) {
   return Math.max(...previous.map((rule) => rule.rotationStartMs ?? reconciliationAccountingStart(rule) ?? 0));
 }
 
+// 整组旧账保留原渠道范围。拆组后须重新核实 Key 的用量归属，避免把解绑渠道的费用计给剩余渠道。
+export async function detachRuleChannels(tx, rule, removed, now) {
+  const channels = rule.channels.filter(({ channelId }) => !removed.includes(channelId));
+  const sourceBinding = Object.fromEntries(Object.entries(rule.sourceBinding ?? {}).filter(([id]) => !removed.includes(Number(id))));
+  const initialRatio = (await tx.listSegments(rule.id)).at(-1)?.ratio ?? null;
+  if (!await tx.archiveRule(rule.id, { now }) ||
+    !await tx.closeStoppedRotation(rule.id, now, { releasedSinceMs: releasedRotationSince(rule.keyIssue) })) throw repositoryError("STALE_SCOPE");
+  await tx.addChannelOptouts(rule.ownStationId, removed, now);
+  const next = await tx.createRule({ ...rule, channels, sourceBinding, initialRatio, keyVerification: null }, { rotationStartMs: now });
+  await tx.markKeyIssue(next.id, { code: "SOURCE_BINDING_UNCONFIRMED", sinceMs: now });
+  return next.id;
+}
+
 // 两个仓库在各自的事务里按同一套边界拆组、合组。纠错可以复用一条当前绑定，正常轮换始终另起一条。
 export async function regroupInTransaction(repository, previous, groups, { historyFromMs, rotationAtMs = null, clearOptouts = false, enqueue = null, enqueueRotation = null, stoppedPredecessors = [], guard = null, archiveSuccessorsAt = null } = {}) {
   guard?.();
   const boundary = regroupRotationBoundary(previous, rotationAtMs);
   const replace = boundary == null && previous.length === 1 && groups.length === 1;
-  for (const { id, endMs } of stoppedPredecessors) {
-    if (!await repository.closeStoppedRotation(id, endMs, { clearKeyIssue: archiveSuccessorsAt != null })) throw repositoryError("STALE_SCOPE");
+  for (const { id, endMs, releasedSinceMs } of stoppedPredecessors) {
+    if (!await repository.closeStoppedRotation(id, endMs, { clearKeyIssue: archiveSuccessorsAt != null, releasedSinceMs })) throw repositoryError("STALE_SCOPE");
   }
   if (!replace) for (const rule of previous) {
     if (!await repository.archiveRule(rule.id, { rotationEndMs: boundary, clearKeyIssue: true })) throw repositoryError("RULE_NOT_FOUND");
