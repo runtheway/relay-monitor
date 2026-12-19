@@ -50,7 +50,7 @@ export async function handleChannelHealthActions(request, rt, operation, actor) 
   if (!ctx && operation === "execute" && body.action === "resolve") {
     if (!resolutionInput(body)) return invalid();
     try {
-      ctx = { station, sourceId: await service.store.originalSource(stationId, body.channelId) };
+      ctx = { station, sourceId: await service.store.actionSource(stationId, body.actionId) };
     } catch (error) {
       return actionFailure(error);
     }
@@ -80,6 +80,7 @@ export async function handleChannelHealthActions(request, rt, operation, actor) 
     if (body.action === "resolve") {
       const input = resolutionInput(body);
       if (!input) return invalid();
+      if (!actor || actor !== rt.store.auth.username) return actionFailure({ code: "BALANCE_DUTY_DENIED", status: 403 });
       return service.actions.resolve(ctx, input, actor).then((result) => Response.json(result), actionFailure);
     }
     const { previewHash, confirmed, intentVerified, windowVerified } = body;

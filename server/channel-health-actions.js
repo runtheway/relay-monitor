@@ -81,9 +81,14 @@ function configuration(channel, saved, models) {
     saved.testModels, effectiveTestModels(channel, saved).effectiveModels, saved.grant.models, models]);
 }
 
+export function frozenConfiguration(channel, saved, item) {
+  return channel.singleKey && channel.revision === item.revision && saved?.grant?.models
+    && configuration(channel, saved, item.requiredModels) === item.balanceConfig;
+}
+
 function balanceOwner(channel, saved, entry) {
   if (entry?.item.source !== "balance") return !saved?.grant?.enabled && (!saved?.actionId || saved.actionId === entry?.row.id);
-  return saved?.actionId === entry.row.id && saved.balanceVersion === entry.item.version && saved.grant.enabled
+  return saved?.actionId === entry.row.id && saved.balanceVersion === entry.item.version && saved.grant?.enabled
     && approved(saved.grant) && saved.grant.bindingHash === entry.item.bindingHash && entry.item.configHash === channel.configHash;
 }
 
@@ -99,6 +104,25 @@ export async function withChannelHealthActionLock(rt, stationId, run, failIfBusy
     return await pending;
   } finally {
     if (locks.get(stationId) === pending) locks.delete(stationId);
+  }
+}
+
+const statusVersion = (rt, stationId) => rt._channelStatusVersions?.get(stationId) ?? 0;
+
+function advanceStatus(rt, stationId) {
+  (rt._channelStatusVersions ??= new Map()).set(stationId, statusVersion(rt, stationId) + 1);
+}
+
+export async function withCurrentCoverage(rt, stationId, prepare, dispatch) {
+  for (;;) {
+    const version = statusVersion(rt, stationId);
+    const plan = await prepare();
+    const result = await withChannelHealthActionLock(rt, stationId, async () => {
+      if (version !== statusVersion(rt, stationId)) return null;
+      advanceStatus(rt, stationId);
+      return { issued: await dispatch(plan) };
+    });
+    if (result) return result.issued;
   }
 }
 
@@ -207,7 +231,8 @@ export function drainPlan(ids, { channels, states, domains, summaries, time, inc
         const fact = channelHealthModelState(saved?.state, model);
         if (fact?.fault || fact?.outcome === CHANNEL_HEALTH_OUTCOME.failing) continue;
         if (includeCoverage) pair.backupChannelIds.push(channel.id);
-        if (includeCoverage && (!balance || fact?.channelStatus === 1) && passedProbe(fact, channel, time, VERIFIED_AGE)) pair.level = "covered_verified";
+        // rc.51 的目录和指定渠道测活都不提供客户请求的原生路由资格。
+        if (includeCoverage && !balance && passedProbe(fact, channel, time, VERIFIED_AGE)) pair.level = "covered_verified";
         else if (pair.level === "uncovered") pair.level = "covered_unprobed";
         if (includeCoverage) backupFacts.set(channel.id, [channel.id, channel.revision, channel.configHash, domain.accountId, domain.keyId]);
       }
@@ -222,7 +247,7 @@ export function drainPlan(ids, { channels, states, domains, summaries, time, inc
   }
   const coverage = includeCoverage ? [...pairs.values()].sort((a, b) => a.group.localeCompare(b.group) || a.model.localeCompare(b.model)) : [];
   if (balance) for (const pair of coverage) {
-    pair.level = pair.level === "covered_verified" ? "verified" : pair.unknown || pair.level === "covered_unprobed" ? "unknown" : "none";
+    pair.level = unknownFault || pair.unknown || pair.level === "covered_unprobed" ? "unknown" : "none";
   }
   return { items: [...items.values()], coverage, counts, backupFacts: [...backupFacts.values()] };
 }
@@ -372,13 +397,36 @@ export function createChannelHealthActions(rt, {
     }, balanceEnabled);
   }
 
+  function actualGaps(item, observedStatus, facts) {
+    const id = item.channelId, current = facts?.channels.get(id);
+    if (current && facts.current() && current.status === observedStatus && !current.routingAmbiguous && facts.domains.has(id)) {
+      return observedStatus === 1 ? [] : coverageOf(facts, [id]).get(id);
+    }
+    return item.plannedGaps.map(gap => ({ ...gap, level: "unknown" }));
+  }
+
   async function resolve(ctx, input, actor) {
-    return withChannelHealthActionLock(rt, ctx.station.id, async () => {
-      const row = await store.transition(ctx.sourceId, input.channelId, (saved) => {
-        if (!saved.actionId) throw actionError("NOT_FOUND", 404);
-        if (saved.actionId !== input.actionId || saved.item.state !== "unconfirmed") throw actionError("CHANNEL_ACTION_BUSY");
-        if (!saved.grant?.dutyOperators.includes(input.dutyOperator)) throw actionError("BALANCE_DUTY_DENIED", 403);
-        const { observedStatus, dutyOperator } = input;
+    const { channelId, observedStatus, dutyOperator } = input;
+    const check = (saved, item) => {
+      if (!saved?.actionId) throw actionError("NOT_FOUND", 404);
+      if (saved.actionId !== input.actionId || item?.state !== "unconfirmed") throw actionError("CHANNEL_ACTION_BUSY");
+      if (item.source === "balance" && !saved.grant?.dutyOperators?.includes(dutyOperator)) throw actionError("BALANCE_DUTY_DENIED", 403);
+    };
+    const saved = (await store.states(ctx.sourceId, channelId)).get(channelId);
+    const previous = saved?.actionId && await store.getAction(ctx.sourceId, saved.actionId);
+    const item = previous?.items.find(i => i.channelId === channelId);
+    check(saved, item);
+    const version = statusVersion(rt, ctx.station.id);
+    const facts = item.source === "balance" && ctx.catalogue
+      ? await directory(ctx, saved.grant.pool, [channelId]).catch(() => null) : null;
+    const gaps = facts && actualGaps(item, observedStatus, facts);
+    const row = await withChannelHealthActionLock(rt, ctx.station.id, () =>
+      store.transition(ctx.sourceId, channelId, (saved) => {
+        check(saved, saved.item);
+        if (saved.item.source === "balance") {
+          saved.item.actualGaps = version === statusVersion(rt, ctx.station.id) && facts?.current()
+            ? gaps : actualGaps(saved.item, observedStatus, null);
+        }
         const disposition = redactDiagnostic(input.disposition, [ctx.station, { accessToken: process.env.BALANCE_ADMIN_TOKEN },
           { accessToken: rt.store.channelHealthProbeToken }]);
         Object.assign(saved.item, { state: "resolved", observedStatus, code: null, resolution: {
@@ -387,20 +435,28 @@ export function createChannelHealthActions(rt, {
         saved.action.status = finalStatus(saved.action.items);
         saved.action.updatedAtMs = now();
         return { row: saved.action, reference: null, revoke: true };
-      });
-      return { action: actionRecord(row) };
-    }, true);
+      }), true);
+    const resolved = row.items.find(i => i.channelId === channelId);
+    if (resolved.source === "balance") await notifyBalance(rt, notify, [resolved], resolved.planId);
+    return { action: actionRecord(row) };
   }
 
-  async function ownership(ctx) {
-    const stopped = [...ctx.channels.values()].filter(({ status }) => status === 2);
+  async function ownership(ctx, states, channel, row) {
+    const stopped = channel ? [channel] : [...ctx.channels.values()].filter(({ status }) => status === 2);
     if (!stopped.length) return new Map();
-    const latest = latestActions(await store.listRecentActionsForOwnership(ctx.sourceId));
-    const states = await store.states(ctx.sourceId);
+    const saved = channel && states.get(channel.id);
+    if (!row && (saved?.actionId || saved?.grant?.enabled)) return new Map();
+    const latest = latestActions(row ? [row] : await store.listRecentActionsForOwnership(ctx.sourceId));
     return new Map(stopped.flatMap((channel) => {
       const drain = ownedDrain(channel, latest);
       return drain && balanceOwner(channel, states.get(channel.id), drain) ? [[channel.id, drain.row.id]] : [];
     }));
+  }
+
+  async function verifyFrozen(ctx, channel, saved, item) {
+    if (frozenConfiguration(channel, saved, item)) return;
+    await invalidate(ctx, item.channelId, saved);
+    throw actionError("CHANNEL_CONFIG_CHANGED");
   }
 
   async function restoreProbe(ctx, channelId, sourceActionId) {
@@ -414,6 +470,7 @@ export function createChannelHealthActions(rt, {
       }
       throw actionError("RESTORE_NOT_OWNED");
     }
+    if (drain.item.source === "balance" && saved?.actionId === sourceActionId) await verifyFrozen(ctx, current, saved, drain.item);
     if (!balanceOwner(current, saved, drain)) throw actionError("RESTORE_NOT_OWNED");
     if (current.configHash !== drain.item.configHash) throw actionError("CHANNEL_CONFIG_CHANGED");
     return { id: drain.row.id, item: drain.item, epoch: balanceWriteEpoch() };
@@ -447,6 +504,7 @@ export function createChannelHealthActions(rt, {
       const owner = target && ownedDrain(target, latest);
       if (!owner && target && saved?.grant?.enabled && saved.actionId === latest.get(id)?.row.id
           && latest.get(id)?.item.state === "confirmed") await invalidate(ctx, id, saved);
+      if (owner?.item.source === "balance" && owner.row.id === saved?.actionId) await verifyFrozen(ctx, target, saved, owner.item);
       const drain = owner && balanceOwner(target, saved, owner) ? owner : null;
       if (drain?.item.source === "balance") {
         const { item, row } = drain;
@@ -611,8 +669,7 @@ export function createChannelHealthActions(rt, {
 
   async function checkStopped(ctx, facts, id, item, actionId) {
     const channel = facts.channels.get(id), saved = facts.states.get(id);
-    if (!channel || channel.status !== 2 || !sameChannelStop(channel, item) || channel.configHash !== item.configHash
-        || channel.revision !== item.revision || configuration(channel, saved, item.requiredModels) !== item.balanceConfig) {
+    if (!channel || channel.status !== 2 || !sameChannelStop(channel, item) || !frozenConfiguration(channel, saved, item)) {
       await invalidate(ctx, id, saved);
       throw actionError("CHANNEL_CONFIG_CHANGED");
     }
@@ -640,7 +697,8 @@ export function createChannelHealthActions(rt, {
         || rt._purgingStations?.has(ctx.station.id) || rt._purgingStations?.has(observation.stationId)) throw actionError("BALANCE_UNVERIFIED");
   }
 
-  async function send(connection, item) {
+  async function send(stationId, connection, item) {
+    advanceStatus(rt, stationId);
     try {
       const { changed } = await writeStatus(connection, item.channelId, item.toStatus);
       item.ack = changed ? "changed" : "unchanged";
@@ -650,28 +708,29 @@ export function createChannelHealthActions(rt, {
         item.code = error.code;
         item.scope = validAccessTokenScope(error.scope) ?? null;
       }
+    } finally {
+      advanceStatus(rt, stationId);
     }
   }
 
   async function balanceDispatch(ctx, row, item, facts, connection, obs, epoch, expiresAtMs) {
     const id = item.channelId, restore = row.action === "restore";
     const before = await read(ctx, id);
-    if (before?.status !== item.fromStatus || before.configHash !== item.configHash || !before.singleKey
-        || restore && !sameChannelStop(before, item)) throw actionError("CHANNEL_STATUS_CHANGED");
-    const guard = (saved) => {
+    if (before) await verifyFrozen(ctx, before, facts.states.get(id), item);
+    if (before?.status !== item.fromStatus || restore && !sameChannelStop(before, item)) throw actionError("CHANNEL_STATUS_CHANGED");
+    await store.transition(ctx.sourceId, id, (saved) => {
       ensureOwner(ctx, epoch, facts, obs);
       if (!saved.grant?.enabled || !approved(saved.grant) || saved.balanceVersion !== item.version
           || saved.grant.bindingHash !== item.bindingHash || expiresAtMs <= now()) throw actionError("BALANCE_VERSION_CONFLICT");
-    };
-    await store.transition(ctx.sourceId, id, (saved) => {
-      guard(saved);
+      if (!frozenConfiguration(before, saved, item)) throw actionError("CHANNEL_CONFIG_CHANGED");
       if (!restore) {
         const tests = balanceTestModels(before, saved);
-        if (!tests.valid || hash(tests.faults) !== hash(item.faults) || configuration(before, saved, tests.requiredModels) !== item.balanceConfig) {
+        if (!tests.valid || hash(tests.faults) !== hash(item.faults) || hash(tests.requiredModels) !== hash(item.requiredModels)) {
           throw actionError("CHANNEL_CONFIG_CHANGED");
         }
       }
       if (saved.actionId !== row.sourceActionId || restore && (saved.item?.state !== "confirmed"
+          || saved.item.balanceConfig !== item.balanceConfig || saved.item.version !== item.version
           || hash(balanceProbes(saved.item, saved, now())) !== hash(item.probes))) throw actionError("CHANNEL_ACTION_BUSY");
       Object.assign(item, { state: "sending", evidence: { basis: obs.basis, sign: obs.sign,
         startedAtMs: obs.startedAtMs, sequence: obs.sequence, pool: obs.pool } });
@@ -684,7 +743,7 @@ export function createChannelHealthActions(rt, {
       ensureOwner(ctx, epoch, facts, obs);
       if (now() >= expiresAtMs) throw actionError("ACTION_PREVIEW_STALE");
       sent = true;
-      await send(connection, item);
+      await send(ctx.station.id, connection, item);
     } catch {
       item.code = "BALANCE_WRITE_DISABLED";
     }
@@ -696,16 +755,17 @@ export function createChannelHealthActions(rt, {
     const id = item.channelId, restore = row.action === "restore";
     const after = await read(ctx, id).catch(() => null);
     item.observedStatus = after?.status ?? null;
+    const version = statusVersion(rt, ctx.station.id);
     const refreshed = await directory(ctx, item.evidence.pool, [id]).catch(() => null);
     const current = refreshed?.channels.get(id);
-    const matches = after?.singleKey && after.configHash === item.configHash && current?.status === item.toStatus
-      && current.configHash === item.configHash && current.revision === item.revision && refreshed.current()
+    const saved = refreshed?.states.get(id);
+    if (after && saved && !frozenConfiguration(after, saved, item)) await invalidate(ctx, id, saved);
+    const matches = after && current?.status === item.toStatus && refreshed.current()
+      && frozenConfiguration(current, saved, item)
       && after.status === item.toStatus && refreshed.domains.get(id)?.bindingHash === item.bindingHash;
-    const gaps = refreshed && current ? coverageOf(refreshed, [id]).get(id) : null;
-    item.actualGaps = !after || after.status !== current?.status ? item.plannedGaps.map((g) => ({ ...g, level: "unknown" }))
-      : after.status === 1 ? [] : gaps;
+    item.actualGaps = actualGaps(item, item.observedStatus, version === statusVersion(rt, ctx.station.id) ? refreshed : null);
     const executor = await store.executor().then(() => true, () => false);
-    await store.transition(ctx.sourceId, id, (saved) => {
+    const committed = await store.transition(ctx.sourceId, id, (saved) => {
       if (saved.actionId !== row.id || saved.item?.state !== "sending") throw actionError("CHANNEL_ACTION_BUSY");
       const valid = saved.balanceVersion === item.version && saved.grant.enabled && approved(saved.grant) && executor
         && context(ctx.station.id)?.sourceId.equals(ctx.sourceId);
@@ -720,9 +780,14 @@ export function createChannelHealthActions(rt, {
       } else {
         Object.assign(item, { state: "unconfirmed", code: "CHANNEL_STATUS_UNCONFIRMED" });
       }
-      row.updatedAtMs = now();
-      return { row, reference };
+      Object.assign(saved.item, item);
+      const more = item.state === "confirmed" && saved.action.items.some(i => i.state === "not_sent" && !i.blockedCode);
+      if (!more) saved.action.status = finalStatus(saved.action.items);
+      saved.action.updatedAtMs = now();
+      return { row: saved.action, reference };
     });
+    row.status = committed.status;
+    row.updatedAtMs = committed.updatedAtMs;
   }
 
   async function observe(ctx, observation, amount, submit) {
@@ -776,16 +841,17 @@ export function createChannelHealthActions(rt, {
         for (const item of row.items) {
           if (item.blockedCode) continue;
           try {
-            const next = await directory(ctx, pool, [item.channelId]);
-            if (basis(next, ids, coverageOf(next, ids)) !== original
-                || items.some((p) => next.channels.get(p.channelId)?.status !== (p.state === "confirmed" ? 2 : 1))) throw actionError("CHANNEL_STATUS_CHANGED");
-            const grant = next.states.get(item.channelId).grant;
-            const connection = await admin(ctx, grant);
-            const issued = await withChannelHealthActionLock(rt, ctx.station.id, async () => {
+            const issued = await withCurrentCoverage(rt, ctx.station.id, async () => {
+              const next = await directory(ctx, pool, [item.channelId]);
+              ensureOwner(ctx, epoch, next, latest);
+              if (basis(next, ids, coverageOf(next, ids)) !== original
+                  || items.some((p) => next.channels.get(p.channelId)?.status !== (p.state === "confirmed" ? 2 : 1))) throw actionError("CHANNEL_STATUS_CHANGED");
+              return { next, connection: await admin(ctx, next.states.get(item.channelId).grant) };
+            }, async ({ next, connection }) => {
               ensureOwner(ctx, epoch, next, latest);
               latest = await fresh(rt.store.get(observation.stationId), epoch, false);
               return balanceDispatch(ctx, row, item, next, connection, latest, epoch, Infinity);
-            }, true);
+            });
             sent ||= issued;
             await settleBalance(ctx, row, item, issued);
           } catch (error) {
@@ -793,11 +859,11 @@ export function createChannelHealthActions(rt, {
             item.blockedCode = error.code === "ADMIN_AUTH_DENIED" ? error.code : "BALANCE_UNVERIFIED";
           }
           if (item.state !== "confirmed") {
-            await persist(row, finalStatus(row.items));
+            if (row.status === "pending") await persist(row, finalStatus(row.items));
             return;
           }
         }
-        await persist(row, finalStatus(row.items));
+        if (row.status === "pending") await persist(row, finalStatus(row.items));
       }
     } finally {
       if (sent) await syncCatalogue();
@@ -832,7 +898,7 @@ export function createChannelHealthActions(rt, {
       item.state = "sending";
       await persist(row, row.status, item);
       sent = true;
-      await send(ctx.station, item);
+      await send(ctx.station.id, ctx.station, item);
       await persist(row);
       const after = await read(ctx, item.channelId).catch(() => null);
       item.observedStatus = after?.status ?? null;
@@ -844,8 +910,9 @@ export function createChannelHealthActions(rt, {
       } else {
         Object.assign(item, { state: "unconfirmed", code: "CHANNEL_STATUS_UNCONFIRMED" });
       }
-      await persist(row, row.status, item);
-      if (item.state !== "confirmed") break;
+      const last = item.state !== "confirmed" || item === row.items.at(-1);
+      await persist(row, last ? finalStatus(row.items) : "pending", item);
+      if (last) return sent;
     }
     await persist(row, finalStatus(row.items));
     return sent;
@@ -929,6 +996,7 @@ export function createChannelHealthActions(rt, {
     if (existing && signed.balance && existing.items[0].dutyOperator !== confirmation.dutyOperator) throw actionError("BALANCE_DUTY_DENIED", 403);
     if (existing) return { action: actionRecord(existing), catalogueRefreshed: false };
     if (signed.expiresAtMs <= now()) throw actionError("ACTION_PREVIEW_STALE");
+    const version = statusVersion(rt, ctx.station.id);
     const result = await plan(ctx, signed);
     if (result.blockedCode || result.digest !== signed.digest) throw actionError("ACTION_PREVIEW_STALE");
     const epoch = balanceWriteEpoch();
@@ -947,6 +1015,8 @@ export function createChannelHealthActions(rt, {
       if (!current?.sourceId.equals(ctx.sourceId) || signed.expiresAtMs <= now()) throw actionError("ACTION_PREVIEW_STALE");
       const existing = await store.getAction(ctx.sourceId, signed.actionId);
       if (existing) return existing;
+      if (version !== statusVersion(rt, ctx.station.id)) throw actionError("ACTION_PREVIEW_STALE");
+      advanceStatus(rt, ctx.station.id);
       const obs = signed.balance && await fresh(rt.store.get(grant.upstreamStationId), epoch, true);
       const time = now();
       const row = { id: signed.actionId, sourceId: current.sourceId, stationId: current.station.id, ownNamespaceKey: current.namespace,
@@ -964,10 +1034,7 @@ export function createChannelHealthActions(rt, {
       }
       return row;
     }, true);
-    if (settle) {
-      await settleBalance(ctx, row, row.items[0], sent);
-      await persist(row, finalStatus(row.items));
-    }
+    if (settle) await settleBalance(ctx, row, row.items[0], sent);
     return { action: actionRecord(row), catalogueRefreshed: sent && await syncCatalogue() };
   }
 

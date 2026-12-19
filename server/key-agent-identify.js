@@ -358,8 +358,12 @@ function requireBinding(valid, changedId) {
   if (!valid) throw Object.assign(new Error("渠道归属未核实"), { code: "SOURCE_BINDING_UNCONFIRMED", changedId });
 }
 
-const forwarding = (channel) => JSON.stringify([channel.id, channel.type, channel.baseUrl, channel.status,
-  channel.configHash, channel.rawGroup, channel.rawModels, channel.testModel, channel.autoBan, channel.statusTime, channel.statusReason, channel.singleKey]);
+function verifyForwarding(before, after, targetId) {
+  requireBinding(before && after);
+  const config = c => [c.id, c.type, c.baseUrl, c.configHash, c.rawGroup, c.rawModels, c.testModel, c.autoBan, c.singleKey];
+  requireBinding(JSON.stringify(config(before)) === JSON.stringify(config(after)), targetId);
+  requireBinding(before.status === after.status && before.statusTime === after.statusTime && before.statusReason === after.statusReason);
+}
 
 export function balanceFingerprint(raw, key) {
   return typeof raw === "string" && /^(?:sk-)?[a-zA-Z0-9_-]{16,}$/.test(raw)
@@ -378,7 +382,7 @@ export async function readBalanceChannels(station, config, targetIds) {
     for (let i = 0; i < targetIds.length; i += 4) {
       await Promise.all(targetIds.slice(i, i + 4).map(async (id) => {
         const detail = await readOwnChannelById(station, id);
-        requireBinding(detail && channels.has(id) && forwarding(detail) === forwarding(channels.get(id)));
+        verifyForwarding(channels.get(id), detail, id);
         channels.set(id, detail);
       }));
     }
@@ -400,8 +404,8 @@ export async function readBalanceChannels(station, config, targetIds) {
   const seen = new Set();
   for (const agent of snapshot.channels) {
     const c = channels.get(agent.id);
-    requireBinding(c && !seen.has(c.id) && agent.type === c.type && agent.status === c.status && agent.baseUrl === c.baseUrl
-      && before.has(c.id) && forwarding(before.get(c.id)) === forwarding(c));
+    verifyForwarding(before.get(agent.id), c, targetIds.includes(agent.id) ? agent.id : undefined);
+    requireBinding(!seen.has(c.id) && agent.type === c.type && agent.status === c.status && agent.baseUrl === c.baseUrl);
     seen.add(c.id);
   }
   const current = () => validBalanceSnapshot(snapshot, start, end, Date.now());

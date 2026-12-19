@@ -1,4 +1,6 @@
 import test from "node:test";
+import { createServer } from "node:http";
+import { execFileSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import assert from "node:assert/strict";
 import { channel } from "node:diagnostics_channel";
@@ -24,10 +26,11 @@ import { createUpstreamKeyLogReader } from "./upstream-key-log.js";
 import { refreshStation } from "./refresh.js";
 import { ensureSchema } from "../db/pool.js";
 import { accumulateBuckets, bucketKeyOf, OWN_CHANNEL_TEST_TOKEN_NAMES } from "../lib/own-log-bucket.js";
-import { balanceEvidence, parseBalanceResponse, queryAccountIdentity, queryNewApiKeyLogPage, queryNewApiStatus, queryOwnChannels, queryOwnChannelRevenue, queryOwnLogWindow, readBalanceEvidence, readOwnChannelById, singleKeyChannel, validBalanceTokenPage, verifyBalanceAdmin } from "../lib/providers.js";
+import { balanceEvidence, parseBalanceResponse, queryAccountIdentity, queryNewApiKeyLogPage, queryNewApiStatus, queryOwnChannels, queryOwnChannelRevenue, queryOwnLogWindow, readBalanceEvidence, readOwnChannelById, singleKeyChannel, updateOwnChannelStatus, validBalanceTokenPage, verifyBalanceAdmin } from "../lib/providers.js";
 import { ChannelHealthStore, channelHealthSourceId, signedGrants } from "./channel-health-store.js";
-import { sameChannelStop, actionRecord, allowsCoverage, beginBalanceObservation, currentBalanceObservation, balanceProbes, balanceTestModels, balanceWriteEpoch, drainPlan } from "./channel-health-actions.js";
-import { balanceFingerprint, balancePool, balanceSlot, readBalanceChannels, validBalanceSnapshot } from "./key-agent-identify.js";
+import { frozenConfiguration, withCurrentCoverage, sameChannelStop, actionRecord, allowsCoverage, beginBalanceObservation, currentBalanceObservation, balanceProbes, balanceTestModels, balanceWriteEpoch, drainPlan } from "./channel-health-actions.js";
+import { channelSummary } from "./channel-health-view.js";
+import { balanceFingerprint, balancePool, balanceSlot, readBalanceChannels, readBalanceDirectory, validBalanceSnapshot } from "./key-agent-identify.js";
 import { createChannelHealth } from "./channel-health.js";
 import { createChannelOnboardingModule } from "./channel-onboarding.js";
 import { handleChannelHealth } from "../app/api/channel-health/handler.js";
@@ -131,7 +134,7 @@ test("跨 8 项的计划一次移除，未核实备选与已知无备选分开",
   facts.domains.set(10, { accountId: "b", addresses: ["b"], fingerprints: ["10"] });
   assert.equal(level(), "unknown");
   facts.states.set(10, { state: { models: { m: { outcome: 1, observedAtMs: 0, channelStatus: 1 } } } });
-  assert.equal(level(), "verified");
+  assert.equal(level(), "unknown");
   facts.unavailable = new Set([10]);
   assert.equal(level(), "unknown");
 });
@@ -571,6 +574,251 @@ async function consoleClient(pool, routes) {
   };
   return { rt, request };
 }
+
+async function regressionSource(t, channelId) {
+  required(["BALANCE_TEST_REGRESSION", "BALANCE_TEST_RELAY_PASSWORD", "BALANCE_TEST_SECRET_KEY"]);
+  const pool = isolatedDatabase(t);
+  const { raw, approval, sourceId } = await grantInputs();
+  const { stationId } = approval;
+  assert.equal(process.env.BALANCE_TEST_REGRESSION, stationId);
+  const { rt, request } = await consoleClient(pool, { stationId });
+  const { actions, store } = rt.channelHealth, ctx = rt.channelHealth.context(stationId);
+  assert.ok(ctx.sourceId.equals(sourceId) && ctx.station.baseUrl === process.env.BALANCE_ADMIN_BASE_URL
+    && new URL(ctx.station.baseUrl).hostname === "127.0.0.1" && balanceWriteEpoch()
+    && new URL(ctx.station.keyAgentUrl).hostname === "127.0.0.1"
+    && !rt.store.channels.length && rt.store.list({ includeUnmonitored: true }).every(s => new URL(s.baseUrl).hostname === "127.0.0.1"));
+  const channel = await actions.read(ctx, channelId);
+  assert.equal(channel.name, "gov79-" + channelId);
+  assert.equal(channel.status, 1);
+  const state = async () => (await store.states(sourceId, channelId)).get(channelId);
+  const input = approval.channels.find(c => c.channelId === channelId);
+  const dutyOperator = approval.dutyOperators[0];
+  return { pool, rt, store, ctx, actions, request, channel, state, input, dutyOperator, raw, approval };
+}
+
+async function nativeStop(t, f, balance, timeout) {
+  const { rt, store, ctx, actions, channel: c, state, input, dutyOperator } = f;
+  const { station, sourceId } = ctx;
+  if (balance) {
+    if (!(await state())?.grant) await store.importGrants(f.raw, f.approval);
+    const saved = await state();
+    await store.configure(sourceId, c.id, saved.balanceVersion, true, true, dutyOperator, false, input.catalogueHash);
+  }
+  const item = { channelId: c.id, name: c.name, fromStatus: 1, toStatus: 2, revision: c.revision, configHash: c.configHash,
+    state: "sending", requiredModels: [c.testModel], ...(balance && { source: "balance", planId: randomUUID(),
+      version: (await state()).balanceVersion, balanceConfig: input.balanceConfig, bindingHash: input.bindingHash,
+      evidence: { pool: input.pool }, plannedGaps: input.combinations.map(p => ({ ...p, level: "unknown" })), actualGaps: [] }) };
+  const row = { id: randomUUID(), sourceId, stationId: station.id, ownNamespaceKey: ctx.namespace, action: "drain",
+    actor: rt.store.auth.username, sourceActionId: null, status: "pending", items: [item], createdAtMs: Date.now(), updatedAtMs: Date.now() };
+  await store.createAction(row);
+  await store.transition(sourceId, c.id, saved => {
+    assert.equal(saved.actionId, null);
+    return { row, reference: row.id };
+  });
+  const events = traceTransport(t, station.baseUrl, timeout ? c.id : null, null);
+  const write = status => updateOwnChannelStatus(station, c.id, status);
+  t.after(async () => {
+    if ((await actions.read(ctx, c.id)).status === 2) await write(1);
+  });
+  if (timeout) {
+    await assert.rejects(write(2));
+    assert.ok(events.some(e => e.method === "POST" && e.errorAfterMs >= 8500));
+    await actions.reconcilePending(ctx);
+  } else {
+    assert.ok((await write(2)).changed);
+    const observed = await actions.read(ctx, c.id);
+    assert.equal(observed.status, 2);
+    assert.equal(observed.configHash, c.configHash);
+    await store.transition(sourceId, c.id, saved => {
+      Object.assign(saved.item, { state: "confirmed", ack: "changed", observedStatus: observed.status,
+        statusTime: observed.statusTime, statusReason: observed.statusReason, confirmedAtMs: Date.now() });
+      saved.action.status = "confirmed";
+      return { row: saved.action, reference: row.id };
+    });
+  }
+  const observedStatus = (await actions.read(ctx, c.id)).status;
+  assert.equal(observedStatus, 2);
+  t.diagnostic(`渠道 #${c.id} 原生写 ${events[0].requestId ?? events[0].errorAfterMs + "ms 超时"}，回读 ${observedStatus}`);
+  return { action: "resolve", actionId: row.id, channelId: c.id, dutyOperator, observedStatus, disposition: "已实查隔离源站", confirmed: true };
+}
+
+test("终验 同源跨池并发停用在锁内作废旧目录，重读后保留最后一路", async t => {
+  const { rt, ctx, approval } = await regressionSource(t, 1);
+  const ids = [1, 3], { station } = ctx;
+  const grants = new Map(approval.channels.map(g => [g.channelId, g]));
+  assert.notEqual(grants.get(1).pool, grants.get(3).pool);
+  const ready = Promise.withResolvers(), firstDone = Promise.withResolvers(), reads = [];
+  const config = { url: station.keyAgentUrl, token: deriveAgentKeys(station.keyAgentSecret).token };
+  const { domains } = await readBalanceDirectory(rt, ctx, grants.get(1).pool,
+    (_, c) => ({ ...c, revision: ctx.channels.get(c.id).revision }), ids);
+  const states = await rt.channelHealth.store.states(ctx.sourceId);
+  const stop = id => withCurrentCoverage(rt, station.id, async () => {
+    const { channels } = await readBalanceChannels(station, config, [id]);
+    const summaries = new Map([...channels].map(([id, c]) => [id, channelSummary(c, states.get(id))]));
+    const { coverage } = drainPlan([id], { channels, states, summaries, domains, balance: true, time: Date.now() });
+    reads.push([id, coverage[0].level]);
+    if (id === 3) ready.resolve();
+    await (id === 1 ? ready : firstDone).promise;
+    return coverage;
+  }, async coverage => {
+    if (!allowsCoverage({ ...grants.get(id), allowLastRoute: id === 1 }, coverage, [])) return false;
+    return (await updateOwnChannelStatus(station, id, 2)).changed;
+  });
+  t.after(async () => {
+    for (const id of ids) if ((await readOwnChannelById(station, id)).status === 2) await updateOwnChannelStatus(station, id, 1);
+  });
+  for (const id of [2, 3]) assert.equal((await readOwnChannelById(station, id)).name, "gov79-" + id);
+  assert.ok((await updateOwnChannelStatus(station, 2, 2)).changed);
+  t.after(() => updateOwnChannelStatus(station, 2, 1));
+  const issued = await Promise.all([stop(1).finally(() => firstDone.resolve()), stop(3).finally(() => ready.resolve())]);
+  assert.deepEqual(issued, [true, false]);
+  assert.deepEqual(reads.filter(([id]) => id === 3), [[3, "unknown"], [3, "none"]]);
+  assert.equal((await readOwnChannelById(station, 3)).status, 1);
+  t.diagnostic(`同源两池覆盖 ${JSON.stringify(reads)}，实发 ${issued.join("/")}`);
+});
+
+test("终验 普通健康超时由当前管理会话结案，无签核也能释放占用", async t => {
+  const f = await regressionSource(t, 2);
+  assert.ok(!(await f.state())?.grant);
+  const switchPath = process.env.BALANCE_WRITE_DISABLED;
+  delete process.env.BALANCE_WRITE_DISABLED;
+  t.after(() => { process.env.BALANCE_WRITE_DISABLED = switchPath; });
+  const input = await nativeStop(t, f, false, true);
+  await assert.rejects(f.store.assertDrained(f.ctx.station.id), { code: "CHANNEL_ACTION_BUSY" });
+  await f.request("execute", null, { ...input, actionId: randomUUID() }, 409);
+  const { action } = await f.request("execute", null, input);
+  assert.equal(action.items[0].resolution.sessionActor, f.rt.store.auth.username);
+  const saved = await f.state();
+  assert.ok(!saved.grant && !saved.actionId);
+  await f.store.assertDrained(f.ctx.station.id);
+  assert.equal((await f.store.getAction(f.ctx.sourceId, input.actionId)).status, "resolved");
+});
+
+test("终验 余额治理拒绝未签核值班人，结案重算缺口并在锁外通知，迟到保存保留结案", async t => {
+  const f = await regressionSource(t, 1);
+  const { rt, store, ctx, request } = f;
+  const input = await nativeStop(t, f, true, true);
+  const stale = await store.getAction(ctx.sourceId, input.actionId);
+  assert.equal(stale.items[0].state, "unconfirmed");
+  const denied = await request("execute", null, { ...input, dutyOperator: randomUUID() }, 403);
+  assert.equal(denied.code, "BALANCE_DUTY_DENIED");
+  assert.equal((await f.state()).actionId, stale.id);
+  assert.equal((await f.actions.read(ctx, 3)).name, "gov79-3");
+  assert.ok((await updateOwnChannelStatus(ctx.station, 3, 2)).changed);
+  t.after(() => updateOwnChannelStatus(ctx.station, 3, 1));
+  const notices = [];
+  const receiver = createServer(async (req, res) => {
+    const locked = rt._channelHealthActionLocks.has(ctx.station.id);
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    notices.push({ locked, ...JSON.parse(text) });
+    res.end();
+  }).listen(0, "127.0.0.1");
+  await once(receiver, "listening");
+  const webhook = await rt.store.addChannel({ type: "webhook", config: { url: "http://127.0.0.1:" + receiver.address().port } });
+  try {
+    const { action } = await request("execute", null, input);
+    await store.updateAction(stale.id, { ...stale, updatedAtMs: Date.now() + 1 });
+    const actual = await store.getAction(ctx.sourceId, stale.id);
+    assert.deepEqual([actual.status, actual.items[0].state, action.items[0].actualGaps.map(p => p.level),
+      notices.map(n => n.locked)], ["resolved", "resolved", ["none", "none"], [false]]);
+    assert.equal(actual.items[0].resolution.disposition, input.disposition);
+    assert.match(notices[0].body, /实际.*无备用.*已停用/);
+    assert.ok(notices[0].body.includes(stale.items[0].planId));
+    assert.ok(!(await f.state()).actionId && (await f.state()).grant.invalidated);
+  } finally {
+    receiver.close();
+    await rt.store.removeChannel(webhook.id);
+  }
+});
+
+test("终验 详情读状态后并发提交停用引用，缺记录及代次不符均阻断", async t => {
+  const f = await regressionSource(t, 5);
+  const { pool, rt, ctx, request } = f;
+  const input = await nativeStop(t, f, true, false);
+  await rt.channelOnboarding.sync();
+  const change = "UPDATE channel_health_state SET balance_action_id = ? WHERE source_id = ? AND channel_id = ?";
+  await pool.query(change, [null, ctx.sourceId, 5]);
+  const single = mysql.createPool(process.env.BALANCE_TEST_MYSQL_DSN + "?connectionLimit=1");
+  t.after(() => single.end());
+  rt.channelHealth = createChannelHealth(rt, { store: new ChannelHealthStore(single) });
+  const detail = () => request("detail", 5, {});
+  const [first] = await Promise.all([detail(), single.query(change, [input.actionId, ctx.sourceId, 5])]);
+  assert.equal(first.summary.blockedCode, "RESTORE_NOT_OWNED");
+  assert.equal(first.summary.restoreActionId, null);
+  assert.equal((await detail()).summary.blockedCode, "RESTORE_RETEST_REQUIRED");
+  await pool.query("UPDATE channel_health_state SET balance_version = balance_version + 1 WHERE source_id = ? AND channel_id = 5", [ctx.sourceId]);
+  assert.equal((await detail()).summary.blockedCode, "RESTORE_NOT_OWNED");
+  await pool.query(change, [randomUUID(), ctx.sourceId, 5]);
+  assert.equal((await detail()).summary.blockedCode, "RESTORE_NOT_OWNED");
+  await pool.query(change, [input.actionId, ctx.sourceId, 5]);
+});
+
+test("终验 实读目标在 Agent 两侧变更立即撤权，改回后旧授权失效", async t => {
+  const f = await regressionSource(t, 4);
+  const { ctx, rt, input, actions } = f;
+  const stop = await nativeStop(t, f, true, false);
+  const current = await f.state();
+  const upstream = rt.store.get(input.upstreamStationId);
+  const change = nativeConfig(ctx, f.channel);
+  const topic = channel("undici:request:headers");
+  let changed = false;
+  function duringRead({ request }) {
+    if (request.origin !== ctx.station.keyAgentUrl || changed) return;
+    changed = true;
+    change({ auto_ban: 1 });
+  }
+  const observation = beginBalanceObservation(rt, upstream, Date.now());
+  const amount = await readBalanceEvidence(upstream);
+  topic.subscribe(duringRead);
+  try {
+    await assert.rejects(rt.channelHealth.balanceSaved(observation, amount), { code: "SOURCE_BINDING_UNCONFIRMED" });
+    assert.ok(changed);
+  } finally {
+    topic.unsubscribe(duringRead);
+    change({});
+  }
+  const saved = await f.state();
+  assert.deepEqual([saved.balanceVersion, saved.grant.invalidated, saved.grant.enabled],
+    [String(BigInt(current.balanceVersion) + 1n), true, false]);
+  await assert.rejects(actions.restoreProbe(ctx, 4, stop.actionId), { code: "RESTORE_NOT_OWNED" });
+  await assert.rejects(f.store.configure(ctx.sourceId, 4, saved.balanceVersion, true, false, f.dutyOperator), { code: "BALANCE_APPROVAL_REQUIRED" });
+});
+
+function nativeConfig(ctx, c) {
+  const config = { id: c.id, type: c.type, name: c.name, weight: c.weight, base_url: c.baseUrl,
+    group: c.rawGroup, models: c.rawModels, setting: JSON.stringify({ responses_websocket_enabled: c.responsesWebSocket }),
+    auto_ban: Number(c.autoBan), test_model: c.testModel };
+  return patch => {
+    const header = "Authorization: " + ctx.station.accessToken + "\nNew-Api-User: " + ctx.station.userId;
+    const result = execFileSync("curl", ["-fsS", "--noproxy", "*", "--cacert", process.env.NODE_EXTRA_CA_CERTS,
+      "-X", "PUT", "-H", "@-", "--json", JSON.stringify({ ...config, ...patch }), ctx.station.baseUrl + "/api/channel/"], { input: header });
+    assert.ok(JSON.parse(result).success);
+  };
+}
+
+test("终验 恢复末次详情的测试模型和自动禁用均须匹配停前冻结摘要", async t => {
+  const f = await regressionSource(t, 6);
+  const { ctx, actions, store } = f;
+  const stop = await nativeStop(t, f, true, false);
+  const change = nativeConfig(ctx, f.channel);
+  await actions.restoreProbe(ctx, 6, stop.actionId);
+  try {
+    for (const patch of [{}, { auto_ban: 1 }, { test_model: "gpt-4o" }]) {
+      change(patch);
+      const current = await actions.read(ctx, 6);
+      assert.equal(current.configHash, f.channel.configHash);
+      await store.transition(ctx.sourceId, 6, saved => {
+        assert.equal(frozenConfiguration(current, saved, saved.item), !Object.keys(patch).length);
+        return { row: saved.action, reference: saved.actionId };
+      });
+    }
+    await assert.rejects(actions.restoreProbe(ctx, 6, stop.actionId), { code: "CHANNEL_CONFIG_CHANGED" });
+  } finally {
+    change({});
+  }
+  assert.equal((await f.state()).grant.invalidated, true);
+});
 
 async function operatorDecision(routes, actionId, operation, deadline, since) {
   console.log(`等待隔离值班人核验 ${operation}，原动作 ${actionId}，请在指定确认文件提交本次决定`);

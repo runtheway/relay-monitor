@@ -87,9 +87,10 @@ export async function handleChannelHealth(request, rt, operation, params, actor)
     const asOf = service.now();
     const heartbeatStartMs = Math.floor(asOf / HEARTBEAT_STEP_MS) * HEARTBEAT_STEP_MS - 47 * HEARTBEAT_STEP_MS;
     const startMs = heartbeatStartMs;
-    const [states, attribution, ownership] = await Promise.all([
-      service.store.states(ctx.sourceId), confirmedChannelAttribution(rt, ctx), service.actions.ownership(ctx),
+    const [states, attribution] = await Promise.all([
+      service.store.states(ctx.sourceId), confirmedChannelAttribution(rt, ctx),
     ]);
+    const ownership = await service.actions.ownership(ctx, states);
     const monitoringByChannel = new Map();
     const items = [];
     let drainableCount = 0;
@@ -212,21 +213,24 @@ export async function handleChannelHealth(request, rt, operation, params, actor)
   };
   if (before && (!modelName(before.model) || model != null && before.model !== model)) return invalid();
   const asOf = service.now(), startMs = asOf - (range === "24h" ? 1 : 7) * CHANNEL_HEALTH_DAY_MS;
-  const [states, attribution, rows, records, ownership] = await Promise.all([
+  const [states, attribution, rows, records] = await Promise.all([
     service.store.states(ctx.sourceId, channelId), confirmedChannelAttribution(rt, ctx),
     service.store.observations(ctx.sourceId, [channelId], startMs, asOf + 1),
     service.store.records(ctx.sourceId, channelId, startMs, before, model),
-    channel.status === 2 ? service.actions.ownership(ctx) : new Map(),
   ]);
   const saved = states.get(channelId), monitoring = channelHealthMonitoring(channel, saved);
   const slots = channelHealthSlots(rows.filter((row) => model == null ? monitoring.effectiveModels.includes(row.model) : row.model === model));
   const grant = saved?.grant;
   const row = saved?.actionId ? await service.store.getAction(ctx.sourceId, saved.actionId) : null;
   const item = row?.items.find((i) => i.channelId === channelId);
+  const ownership = channel.status === 2
+    ? await service.actions.ownership(ctx, states, channel, row)
+    : new Map();
   const blockedCode = !grant?.models || !approved(grant) ? "BALANCE_APPROVAL_REQUIRED"
     : ["sending", "unconfirmed"].includes(item?.state) ? "CHANNEL_ACTION_BUSY"
     : !grant.enabled ? null : !balanceWriteEpoch() ? "BALANCE_WRITE_DISABLED"
-    : channel.status === 1 ? null : !ownership.has(channelId) ? "RESTORE_NOT_OWNED"
+    : saved.actionId && (!item || item.version !== saved.balanceVersion) ? "RESTORE_NOT_OWNED"
+    : channel.status === 1 ? null : !ownership.has(channelId) || !item?.requiredModels?.length ? "RESTORE_NOT_OWNED"
     : balanceProbes(item, saved, asOf).length !== item.requiredModels.length ? "RESTORE_RETEST_REQUIRED" : null;
   const page = records.slice(0, CHANNEL_HEALTH_RECORD_LIMIT), last = page.at(-1);
   return Response.json({

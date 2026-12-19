@@ -121,6 +121,12 @@ async function changeGrant(conn, sourceId, channelId, saved, grant) {
   return { balanceEnabled: grant.enabled, allowLastRoute: grant.allowLastRoute, balanceVersion: String(BigInt(saved.balanceVersion) + 1n) };
 }
 
+async function writeAction(conn, id, { status, items, updatedAtMs }, expected) {
+  const [result] = await conn.query(`UPDATE channel_health_actions SET status = ?, items_json = ?, updated_at_ms = ?
+    WHERE id = ? AND status = ?`, [status, JSON.stringify(items), updatedAtMs, id, expected]);
+  return result.affectedRows === 1;
+}
+
 export class ChannelHealthStore {
   constructor(pool) {
     this.pool = pool;
@@ -201,6 +207,12 @@ export class ChannelHealthStore {
     return rows[0].source_id;
   }
 
+  async actionSource(stationId, actionId) {
+    const [[row]] = await this.pool.query("SELECT source_id FROM channel_health_actions WHERE station_id = ? AND id = ?", [stationId, actionId]);
+    if (!row) throw balanceError("NOT_FOUND", 404);
+    return row.source_id;
+  }
+
   async retest(sourceId, channelId, actionId, version, change) {
     return this.transition(sourceId, channelId, (saved) => {
       if (saved.actionId !== actionId || saved.action?.status === "pending" || saved.action?.action !== "drain" || saved.item?.state !== "confirmed"
@@ -214,9 +226,11 @@ export class ChannelHealthStore {
   async transition(sourceId, channelId, run) {
     return this.transaction(async (conn) => {
       const saved = await lockedState(conn, sourceId, channelId);
+      const previous = saved.action?.status;
       const { row, reference, revoke } = await run(saved, conn);
-      await this.updateAction(row.id, row, conn);
-      if (revoke) {
+      const expected = saved.actionId === row.id ? previous : "pending";
+      if (!await writeAction(conn, row.id, row, expected)) throw balanceError("CHANNEL_ACTION_BUSY");
+      if (revoke && saved.grant) {
         await changeGrant(conn, sourceId, channelId, saved, { ...saved.grant, enabled: false, allowLastRoute: false, invalidated: true });
       } else if (saved.actionId !== reference) {
         await conn.query("UPDATE channel_health_state SET balance_action_id = ? WHERE source_id = ? AND channel_id = ?",
@@ -259,22 +273,26 @@ export class ChannelHealthStore {
     );
   }
 
-  async updateAction(id, { status, items, updatedAtMs, claim }, conn = this.pool) {
-    if (claim) {
-      const { row, item } = claim;
+  async updateAction(id, update) {
+    if (update.claim) {
+      const { row, item } = update.claim;
       return this.transition(row.sourceId, item.channelId, (saved) => {
         if (item.state === "sending") {
           if (saved.grant?.enabled || occupied(saved) || saved.actionId && saved.actionId !== row.sourceActionId) {
             throw balanceError("CHANNEL_ACTION_BUSY");
           }
-        } else if (saved.actionId !== id) throw balanceError("CHANNEL_ACTION_BUSY");
+          return { row, reference: id };
+        }
+        if (saved.actionId !== id || saved.item.state !== "sending") throw balanceError("CHANNEL_ACTION_BUSY");
+        Object.assign(saved.item, item);
+        saved.action.status = row.status;
+        saved.action.updatedAtMs = row.updatedAtMs;
         const reference = item.state === "failed" ? row.sourceActionId
           : item.state === "confirmed" && row.action === "restore" ? null : id;
-        return { row, reference };
+        return { row: saved.action, reference };
       });
     }
-    await conn.query("UPDATE channel_health_actions SET status = ?, items_json = ?, updated_at_ms = ? WHERE id = ?",
-      [status, JSON.stringify(items), updatedAtMs, id]);
+    return writeAction(this.pool, id, update, "pending");
   }
 
   async getAction(sourceId, id) {
