@@ -1,30 +1,42 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { App, Button, Checkbox, Modal, Spin } from "antd";
+import { App, Button, Checkbox, Input, Modal, Select, Spin } from "antd";
 import { CHANNEL_HEALTH_PENDING_JOB_STATES } from "../../../lib/channel-health";
 import { api } from "../../../lib/client";
-import { formatZonedTime } from "../../../lib/format";
+import { formatZonedDateTime } from "../../../lib/format";
 import { StatusTag } from "../../components/status";
 import type { Level } from "../../components/status";
 import { COPY } from "./copy";
-import { reasonLabel } from "./types";
+import { describeChannelHealthError, reasonLabel } from "./types";
 import type {
   ChannelActionCoverageRow,
   ChannelActionExecuteResponse,
-  ChannelActionKind,
   ChannelActionPreviewResponse,
   ChannelActionRecord,
+  ChannelActionResolveResponse,
 } from "./types";
 
 const MAX_BATCH = 8;
 const COVERAGE_PREVIEW_LIMIT = 12;
 const JOB_POLL_MS = 1200;
 const JOB_POLL_MAX_MS = 5 * 60_000;
+const DISPOSITION_MAX = 500;
+const PREVIEW_EXPIRED_CODES = new Set(["ACTION_PREVIEW_STALE", "PREVIEW_EXPIRED", "PREVIEW_MISMATCH"]);
+
+export type ActionModalResolveRequest = {
+  action: "resolve";
+  actionId: string;
+  channelId: number;
+  channelName?: string;
+  observedStatus?: number | null;
+  titleHint?: string;
+};
 
 export type ActionModalRequest =
   | { action: "drain"; incidentId: string; titleHint?: string }
   | { action: "drain"; channelIds: number[]; titleHint?: string }
-  | { action: "restore"; channelId: number; titleHint?: string };
+  | { action: "restore"; channelId: number; titleHint?: string }
+  | ActionModalResolveRequest;
 
 type Props = {
   open: boolean;
@@ -49,15 +61,13 @@ function levelOfActionStatus(status: string): Level {
   return "muted";
 }
 
-function describeActionError(err: any): string {
-  const scope = typeof err?.scope === "string" && err.scope ? err.scope : "";
-  if (err?.code === "ACCESS_TOKEN_SCOPE_DENIED" && scope) return COPY.actions.scopeMissingHint(scope);
-  return reasonLabel(err?.code) || (typeof err?.message === "string" && err.message ? err.message : COPY.actions.previewFailed);
-}
-
 function statusText(code: number | null | undefined): string {
   if (code == null) return "—";
   return COPY.actions.statusShort[code] || String(code);
+}
+
+function isValidObservedStatus(value: number | null | undefined): value is 1 | 2 | 3 {
+  return value === 1 || value === 2 || value === 3;
 }
 
 export function ChannelHealthActionModal({
@@ -77,6 +87,11 @@ export function ChannelHealthActionModal({
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [confirmed, setConfirmed] = useState(false);
+  const [dutyOperator, setDutyOperator] = useState("");
+  const [intentVerified, setIntentVerified] = useState(false);
+  const [windowVerified, setWindowVerified] = useState(false);
+  const [resolveObservedStatus, setResolveObservedStatus] = useState<number | null>(null);
+  const [resolveDisposition, setResolveDisposition] = useState("");
   const [showAllCoverage, setShowAllCoverage] = useState(false);
   const [executing, setExecuting] = useState(false);
   const [retesting, setRetesting] = useState(false);
@@ -119,7 +134,7 @@ export function ChannelHealthActionModal({
       } catch (err: any) {
         if (!aliveRef.current || seq !== previewSeqRef.current) return null;
         setPreview(null);
-        setPreviewError(describeActionError(err));
+        setPreviewError(describeChannelHealthError(err, COPY.actions.previewFailed));
         return null;
       } finally {
         if (aliveRef.current && seq === previewSeqRef.current) setLoadingPreview(false);
@@ -139,8 +154,17 @@ export function ChannelHealthActionModal({
     setExecError(null);
     setResult(null);
     setConfirmed(false);
+    setDutyOperator("");
+    setIntentVerified(false);
+    setWindowVerified(false);
+    setResolveDisposition("");
     setShowAllCoverage(false);
     setSelectedIds([]);
+    if (request.action === "resolve") {
+      setResolveObservedStatus(isValidObservedStatus(request.observedStatus) ? request.observedStatus : null);
+      return;
+    }
+    setResolveObservedStatus(null);
     if (request.action === "restore") {
       void runPreview({ action: "restore", channelIds: [request.channelId] }, { seedBase: true });
     } else if ("incidentId" in request) {
@@ -150,11 +174,11 @@ export function ChannelHealthActionModal({
     }
   }, [open, ownStationId, request, runPreview]);
 
-  const actionKind: ChannelActionKind = request?.action ?? "drain";
+  const mode = request?.action ?? "drain";
   const busy = loadingPreview || executing || retesting || pollingAction;
 
   const handleToggleChannel = async (channelId: number, checked: boolean) => {
-    if (busy || actionKind !== "drain" || !preview) return;
+    if (busy || mode !== "drain" || !preview) return;
     const next = checked
       ? [...new Set([...selectedIds, channelId])].sort((a, b) => a - b)
       : selectedIds.filter((id) => id !== channelId);
@@ -175,7 +199,7 @@ export function ChannelHealthActionModal({
   };
 
   const handleRefreshPreview = async () => {
-    if (!request || busy) return;
+    if (!request || request.action === "resolve" || busy) return;
     if (request.action === "restore") {
       await runPreview({ action: "restore", channelIds: [request.channelId] }, { seedBase: true });
     } else if (selectedIds.length) {
@@ -201,7 +225,7 @@ export function ChannelHealthActionModal({
       const jobs: Array<{ jobId: string; state: string }> =
         Array.isArray(res?.jobs) && res.jobs.length ? res.jobs : res?.jobId ? [{ jobId: res.jobId, state: res.state }] : [];
       if (!jobs.length) {
-        setExecError(describeActionError(res));
+        setExecError(describeChannelHealthError(res, COPY.actions.executeFailed));
         return;
       }
       message.info(COPY.actions.retestSubmitted);
@@ -241,23 +265,84 @@ export function ChannelHealthActionModal({
       }
       const next = await runPreview({ action: "restore", channelIds: [request.channelId] });
       if (!next) return;
-      if (!next.blockedCode && next.previewHash) message.success(COPY.actions.retestAllPassed);
+      const nextBlocked = next.blockedCode || next.items?.[0]?.blockedCode || null;
+      if (!nextBlocked && next.previewHash) message.success(COPY.actions.retestAllPassed);
       else message.warning(COPY.actions.retestStillFailing);
     } catch (err: any) {
-      if (aliveRef.current) setExecError(describeActionError(err));
+      if (aliveRef.current) setExecError(describeChannelHealthError(err, COPY.actions.executeFailed));
     } finally {
       if (aliveRef.current) setRetesting(false);
     }
   };
 
-  const handleExecute = async () => {
-    if (!preview?.previewHash || !confirmed || busy) return;
+  const handleResolveExecute = async () => {
+    if (!request || request.action !== "resolve" || busy || !confirmed) return;
+    const trimmedDuty = dutyOperator.trim();
+    const trimmedDisposition = resolveDisposition.trim();
+    if (
+      !isValidObservedStatus(resolveObservedStatus) ||
+      !trimmedDuty ||
+      trimmedDisposition.length < 1 ||
+      trimmedDisposition.length > DISPOSITION_MAX
+    ) {
+      return;
+    }
     setExecuting(true);
     setExecError(null);
     try {
       const res = (await api("/api/channel-health/actions/execute", {
         method: "POST",
-        body: { ownStationId, previewHash: preview.previewHash, confirmed: true },
+        body: {
+          ownStationId,
+          action: "resolve",
+          actionId: request.actionId,
+          channelId: request.channelId,
+          observedStatus: resolveObservedStatus,
+          disposition: trimmedDisposition,
+          dutyOperator: trimmedDuty,
+          confirmed: true,
+        },
+      })) as ChannelActionResolveResponse;
+      if (!aliveRef.current) return;
+      setResult({ action: res.action, catalogueRefreshed: true });
+      message.success(COPY.actions.resolveSubmitted);
+      onCompleted();
+    } catch (err: any) {
+      if (!aliveRef.current) return;
+      setExecError(describeChannelHealthError(err, COPY.actions.resolveFailed));
+    } finally {
+      if (aliveRef.current) setExecuting(false);
+    }
+  };
+
+  const handleExecute = async () => {
+    if (request?.action === "resolve") {
+      await handleResolveExecute();
+      return;
+    }
+    if (!preview?.previewHash || !confirmed || busy) return;
+    if (mode === "restore" && (!dutyOperator.trim() || !intentVerified || !windowVerified)) return;
+    setExecuting(true);
+    setExecError(null);
+    try {
+      const body =
+        mode === "restore"
+          ? {
+              ownStationId,
+              previewHash: preview.previewHash,
+              confirmed: true,
+              dutyOperator: dutyOperator.trim(),
+              intentVerified: true,
+              windowVerified: true,
+            }
+          : {
+              ownStationId,
+              previewHash: preview.previewHash,
+              confirmed: true,
+            };
+      const res = (await api("/api/channel-health/actions/execute", {
+        method: "POST",
+        body,
       })) as ChannelActionExecuteResponse;
       if (!aliveRef.current) return;
       setResult(res);
@@ -290,8 +375,8 @@ export function ChannelHealthActionModal({
       }
     } catch (err: any) {
       if (!aliveRef.current) return;
-      setExecError(describeActionError(err));
-      if (err?.code === "ACTION_PREVIEW_STALE") {
+      setExecError(describeChannelHealthError(err, COPY.actions.executeFailed));
+      if (typeof err?.code === "string" && PREVIEW_EXPIRED_CODES.has(err.code)) {
         setConfirmed(false);
         setPreview((prev) => (prev ? { ...prev, previewHash: null, expiresAtMs: null } : prev));
       }
@@ -333,16 +418,41 @@ export function ChannelHealthActionModal({
 
   const displayItems = useMemo(() => {
     if (!preview) return [];
-    if (actionKind !== "drain" || !baseItems.length) return preview.items;
+    if (mode !== "drain" || !baseItems.length) return preview.items;
     const latestById = new Map(preview.items.map((item) => [item.channelId, item]));
     return baseItems.map((item) => latestById.get(item.channelId) ?? item);
-  }, [actionKind, baseItems, preview]);
+  }, [mode, baseItems, preview]);
 
-  const restoreItem = actionKind === "restore" ? preview?.items?.[0] ?? null : null;
-  const canExecute = Boolean(preview?.previewHash && !preview.blockedCode && confirmed && !busy && !result);
+  const restoreItem = mode === "restore" ? preview?.items?.[0] ?? null : null;
+  const effectiveBlockedCode = preview?.blockedCode || restoreItem?.blockedCode || null;
+  const trimmedDuty = dutyOperator.trim();
+  const trimmedDisposition = resolveDisposition.trim();
+  const canExecute =
+    mode === "resolve"
+      ? Boolean(
+          isValidObservedStatus(resolveObservedStatus) &&
+            trimmedDuty.length > 0 &&
+            trimmedDisposition.length >= 1 &&
+            trimmedDisposition.length <= DISPOSITION_MAX &&
+            confirmed &&
+            !busy &&
+            !result,
+        )
+      : mode === "restore"
+        ? Boolean(
+            preview?.previewHash &&
+              !effectiveBlockedCode &&
+              trimmedDuty.length > 0 &&
+              intentVerified &&
+              windowVerified &&
+              confirmed &&
+              !busy &&
+              !result,
+          )
+        : Boolean(preview?.previewHash && !preview.blockedCode && confirmed && !busy && !result);
   const canRetest = Boolean(
-    actionKind === "restore" &&
-      preview?.blockedCode === "RESTORE_RETEST_REQUIRED" &&
+    mode === "restore" &&
+      effectiveBlockedCode === "RESTORE_RETEST_REQUIRED" &&
       restoreItem?.sourceActionId &&
       !busy &&
       !result,
@@ -361,38 +471,67 @@ export function ChannelHealthActionModal({
         {rec.status === "pending" && (
           <div className="jy-ch-act-notice jy-ch-act-notice--warn">{COPY.actions.resultPolling}</div>
         )}
-        {rec.status !== "pending" && !res.catalogueRefreshed && (
+        {rec.status !== "pending" && res.catalogueRefreshed === false && (
           <div className="jy-ch-act-notice jy-ch-act-notice--warn">{COPY.actions.catalogueRefreshWarn}</div>
         )}
         <div className="jy-ch-act-list">
           {rec.items.map((item) => {
             const itemError = item.code === "ACCESS_TOKEN_SCOPE_DENIED" && item.scope
               ? COPY.actions.scopeMissingHint(item.scope)
-              : item.code ? reasonLabel(item.code) || item.code : "";
+              : item.code ? reasonLabel(item.code) || "" : "";
+            const blockedText = item.blockedCode ? reasonLabel(item.blockedCode) || COPY.balance.blockedFallback : "";
             return (
-              <div key={item.channelId} className="jy-ch-act-item">
-                <div className="jy-ch-act-item-main">
-                  <div className="jy-ch-name">
-                    {item.name || channelLabel(item.channelId)} <span className="jy-ch-sub">#{item.channelId}</span>
+              <div key={item.channelId} className="jy-ch-act-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <div className="jy-ch-act-item-main">
+                    <div className="jy-ch-name">
+                      {item.name || channelLabel(item.channelId)} <span className="jy-ch-sub">#{item.channelId}</span>
+                    </div>
+                    <div className="jy-ch-sub" style={{ maxWidth: "100%", whiteSpace: "normal" }}>
+                      {COPY.actions.targetStatusLabel}：{statusText(item.fromStatus)} → {statusText(item.toStatus)} · {COPY.actions.observedStatusLabel}：{statusText(item.observedStatus)}
+                      {item.confirmedAtMs != null
+                        ? ` · ${COPY.actions.historyConfirmedAt}：${formatZonedDateTime(item.confirmedAtMs, tz)}`
+                        : ""}
+                      {itemError ? ` · ${itemError}` : ""}
+                    </div>
+                    {blockedText && (
+                      <div className="jy-ch-act-item-err">
+                        {COPY.balance.blockedLabel}：{blockedText}
+                      </div>
+                    )}
                   </div>
-                  <div className="jy-ch-sub" style={{ maxWidth: "100%" }}>
-                    {COPY.actions.targetStatusLabel}：{statusText(item.fromStatus)} → {statusText(item.toStatus)} · {COPY.actions.observedStatusLabel}：{statusText(item.observedStatus)}
-                    {itemError ? ` · ${itemError}` : ""}
-                  </div>
+                  <StatusTag level={levelOfActionStatus(item.state)}>
+                    {COPY.actions.itemStateLabel[item.state] || item.state}
+                  </StatusTag>
                 </div>
-                <StatusTag level={levelOfActionStatus(item.state)}>
-                  {COPY.actions.itemStateLabel[item.state] || item.state}
-                </StatusTag>
+                {item.resolution && (
+                  <div style={{ fontSize: 12, color: "var(--jy-ink-2)", paddingTop: 4, borderTop: "1px dashed var(--jy-rule-soft)" }}>
+                    {COPY.actions.historyResolutionDuty}：{item.resolution.dutyOperator} · {COPY.actions.historyResolutionStatus}：{statusText(item.resolution.observedStatus)} · {COPY.actions.historyResolutionAt}：{formatZonedDateTime(item.resolution.resolvedAtMs, tz)} · {item.resolution.disposition}
+                  </div>
+                )}
               </div>
             );
           })}
         </div>
         <div className="jy-ch-field-hint">
-          {COPY.actions.historyActorPrefix}：{rec.actor} · {formatZonedTime(rec.updatedAtMs, tz)}
+          {COPY.actions.historyActorPrefix}：{rec.actor} · {formatZonedDateTime(rec.updatedAtMs, tz)}
         </div>
       </div>
     );
   };
+
+  const modalTitle =
+    mode === "resolve"
+      ? COPY.actions.resolveTitle
+      : mode === "restore"
+        ? COPY.actions.restoreTitle
+        : COPY.actions.drainTitle;
+
+  const observedStatusOptions = [
+    { value: 1, label: `${COPY.actions.statusShort[1]}（1）` },
+    { value: 2, label: `${COPY.actions.statusShort[2]}（2）` },
+    { value: 3, label: `${COPY.actions.statusShort[3]}（3）` },
+  ];
 
   return (
     <Modal
@@ -403,7 +542,7 @@ export function ChannelHealthActionModal({
       width={680}
       title={
         <div>
-          <div>{actionKind === "restore" ? COPY.actions.restoreTitle : COPY.actions.drainTitle}</div>
+          <div>{modalTitle}</div>
           {request?.titleHint && <div className="jy-ch-sub" style={{ maxWidth: "100%" }}>{request.titleHint}</div>}
         </div>
       }
@@ -414,9 +553,13 @@ export function ChannelHealthActionModal({
           </Button>
         ) : (
           <div className="jy-ch-act-foot">
-            <Button disabled={busy} onClick={handleRefreshPreview}>
-              {COPY.actions.refreshPreview}
-            </Button>
+            {mode === "resolve" ? (
+              <span />
+            ) : (
+              <Button disabled={busy} onClick={handleRefreshPreview}>
+                {COPY.actions.refreshPreview}
+              </Button>
+            )}
             <div style={{ display: "flex", gap: 8 }}>
               <Button disabled={busy} onClick={onClose}>
                 {COPY.actions.cancel}
@@ -426,7 +569,11 @@ export function ChannelHealthActionModal({
                   {retesting ? COPY.actions.retestingBtn : COPY.actions.retestBtn}
                 </Button>
               )}
-              {actionKind === "drain" ? (
+              {mode === "resolve" ? (
+                <Button type="primary" loading={executing} disabled={!canExecute} onClick={handleExecute}>
+                  {COPY.actions.resolveConfirmBtn}
+                </Button>
+              ) : mode === "drain" ? (
                 <Button type="primary" danger loading={executing} disabled={!canExecute} onClick={handleExecute}>
                   {COPY.actions.confirmDrainBtn(selectedIds.length)}
                 </Button>
@@ -444,6 +591,63 @@ export function ChannelHealthActionModal({
     >
       {result ? (
         renderResult(result)
+      ) : mode === "resolve" && request?.action === "resolve" ? (
+        <div className="jy-ch-act-body">
+          {execError && <div className="jy-ch-act-notice jy-ch-act-notice--crit">{execError}</div>}
+          <div className="jy-ch-act-notice jy-ch-act-notice--warn">{COPY.actions.resolveWarn}</div>
+          <div className="jy-ch-act-list">
+            <div className="jy-ch-act-item">
+              <div className="jy-ch-act-item-main">
+                <div className="jy-ch-name">
+                  {request.channelName || channelLabel(request.channelId)}{" "}
+                  <span className="jy-ch-sub">#{request.channelId}</span>
+                </div>
+                <div className="jy-ch-sub" style={{ maxWidth: "100%" }}>
+                  {COPY.actions.resolveActionIdLabel}：<span className="jy-ch-model">{request.actionId}</span>
+                </div>
+              </div>
+              <StatusTag level="warn">{COPY.actions.itemStateLabel.unconfirmed}</StatusTag>
+            </div>
+          </div>
+          <div>
+            <label className="jy-ch-field-label">{COPY.actions.resolveObservedLabel}</label>
+            <Select
+              style={{ width: "100%" }}
+              value={resolveObservedStatus}
+              placeholder={COPY.actions.resolveObservedPlaceholder}
+              options={observedStatusOptions}
+              disabled={busy}
+              onChange={(val) => setResolveObservedStatus(val)}
+            />
+          </div>
+          <div>
+            <label className="jy-ch-field-label">{COPY.actions.resolveDutyLabel}</label>
+            <Input
+              value={dutyOperator}
+              maxLength={120}
+              disabled={busy}
+              placeholder={COPY.actions.resolveDutyPlaceholder}
+              onChange={(e) => setDutyOperator(e.target.value)}
+            />
+          </div>
+          <div>
+            <label className="jy-ch-field-label">{COPY.actions.resolveDispositionLabel}</label>
+            <Input.TextArea
+              rows={3}
+              value={resolveDisposition}
+              maxLength={DISPOSITION_MAX}
+              showCount
+              disabled={busy}
+              placeholder={COPY.actions.resolveDispositionPlaceholder}
+              onChange={(e) => setResolveDisposition(e.target.value)}
+            />
+          </div>
+          <div className="jy-ch-act-confirm">
+            <Checkbox checked={confirmed} disabled={busy} onChange={(e) => setConfirmed(e.target.checked)}>
+              {COPY.actions.resolveConfirmCheck}
+            </Checkbox>
+          </div>
+        </div>
       ) : loadingPreview && !preview ? (
         <div style={{ padding: 36, textAlign: "center" }}>
           <Spin />
@@ -457,9 +661,9 @@ export function ChannelHealthActionModal({
         <div className="jy-ch-act-body">
           {execError && <div className="jy-ch-act-notice jy-ch-act-notice--crit">{execError}</div>}
 
-          {preview.blockedCode && (
+          {effectiveBlockedCode && (
             <div className="jy-ch-act-notice jy-ch-act-notice--warn">
-              {reasonLabel(preview.blockedCode) || preview.blockedCode}
+              {reasonLabel(effectiveBlockedCode) || COPY.balance.blockedFallback}
             </div>
           )}
 
@@ -467,20 +671,26 @@ export function ChannelHealthActionModal({
           <div>
             <div className="jy-ch-act-sec-head">
               <span>{COPY.actions.channelsSection}</span>
-              {actionKind === "drain" && (
+              {mode === "drain" && (
                 <span className="jy-ch-field-hint" style={{ marginTop: 0 }}>
                   {COPY.actions.batchHint(selectedIds.length, Math.max(baseCandidateCount, preview.candidateCount), MAX_BATCH)}
+                </span>
+              )}
+              {mode === "restore" && preview.expiresAtMs != null && (
+                <span className="jy-ch-field-hint jy-ch-num" style={{ marginTop: 0 }}>
+                  {COPY.actions.previewExpiresLabel}：{formatZonedDateTime(preview.expiresAtMs, tz)}
                 </span>
               )}
             </div>
             <div className="jy-ch-act-list">
               {displayItems.map((item) => {
                 const checked = selectedIds.includes(item.channelId);
-                const hardBlocked = item.code === "CHANNEL_NOT_FAILING" || item.code === "CHANNEL_STATUS_CHANGED" || item.code === "ROUTING_UNVERIFIED";
-                const canToggle = actionKind === "drain" && (checked || (!hardBlocked && selectedIds.length < MAX_BATCH));
+                const itemCode = item.code || item.blockedCode || null;
+                const hardBlocked = itemCode === "CHANNEL_NOT_FAILING" || itemCode === "CHANNEL_STATUS_CHANGED" || itemCode === "ROUTING_UNVERIFIED";
+                const canToggle = mode === "drain" && (checked || (!hardBlocked && selectedIds.length < MAX_BATCH));
                 return (
                   <div key={item.channelId} className="jy-ch-act-item">
-                    {actionKind === "drain" && (
+                    {mode === "drain" && (
                       <Checkbox
                         checked={checked}
                         disabled={busy || !canToggle}
@@ -499,13 +709,13 @@ export function ChannelHealthActionModal({
                           {item.requiredModels.join("、")}
                         </div>
                       )}
-                      {item.code && (
-                        <div className="jy-ch-act-item-err">{reasonLabel(item.code) || item.code}</div>
+                      {itemCode && (
+                        <div className="jy-ch-act-item-err">{reasonLabel(itemCode) || COPY.balance.blockedFallback}</div>
                       )}
                     </div>
                     <StatusTag level={item.eligible ? "good" : "crit"}>
                       {item.eligible
-                        ? actionKind === "restore"
+                        ? mode === "restore"
                           ? COPY.actions.restoreModelPassed
                           : COPY.actions.drainEligibleTag
                         : COPY.actions.itemStateLabel.failed}
@@ -517,7 +727,7 @@ export function ChannelHealthActionModal({
           </div>
 
           {/* 摘流模式：备用渠道汇总与明细 */}
-          {actionKind === "drain" && (
+          {mode === "drain" && (
             <div>
               <div className="jy-ch-act-sec-head">
                 <span>{COPY.actions.backupSection}</span>
@@ -585,8 +795,8 @@ export function ChannelHealthActionModal({
             </div>
           )}
 
-          {/* 恢复模式：原故障模型复测清单 */}
-          {actionKind === "restore" && restoreItem && (
+          {/* 恢复模式：必测模型复测清单 */}
+          {mode === "restore" && restoreItem && (
             <div>
               <div className="jy-ch-act-sec-head">
                 <span>{COPY.actions.restoreModelsSection}</span>
@@ -615,13 +825,33 @@ export function ChannelHealthActionModal({
           )}
 
           {/* 确认告知与勾选 */}
-          {preview.previewHash && !preview.blockedCode && (
-            <div className="jy-ch-act-confirm">
-              <div className="jy-ch-field-hint" style={{ marginTop: 0, marginBottom: 8 }}>
-                {actionKind === "restore" ? COPY.actions.restoreWarn : COPY.actions.drainWarn}
+          {preview.previewHash && !effectiveBlockedCode && (
+            <div className="jy-ch-act-confirm" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div className="jy-ch-field-hint" style={{ marginTop: 0 }}>
+                {mode === "restore" ? COPY.actions.restoreWarn : COPY.actions.drainWarn}
               </div>
+              {mode === "restore" && (
+                <>
+                  <div>
+                    <label className="jy-ch-field-label">{COPY.actions.restoreDutyLabel}</label>
+                    <Input
+                      value={dutyOperator}
+                      maxLength={120}
+                      disabled={busy}
+                      placeholder={COPY.actions.restoreDutyPlaceholder}
+                      onChange={(e) => setDutyOperator(e.target.value)}
+                    />
+                  </div>
+                  <Checkbox checked={intentVerified} disabled={busy} onChange={(e) => setIntentVerified(e.target.checked)}>
+                    {COPY.actions.restoreIntentCheck}
+                  </Checkbox>
+                  <Checkbox checked={windowVerified} disabled={busy} onChange={(e) => setWindowVerified(e.target.checked)}>
+                    {COPY.actions.restoreWindowCheck}
+                  </Checkbox>
+                </>
+              )}
               <Checkbox checked={confirmed} disabled={busy} onChange={(e) => setConfirmed(e.target.checked)}>
-                {actionKind === "restore" ? COPY.actions.restoreConfirmCheck : COPY.actions.drainConfirmCheck}
+                {mode === "restore" ? COPY.actions.restoreConfirmCheck : COPY.actions.drainConfirmCheck}
               </Checkbox>
             </div>
           )}

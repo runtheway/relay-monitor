@@ -92,6 +92,8 @@ const ENGLISH_ALLOWED_IN = Object.freeze({
   "app/(dashboard)/settings/copy.ts": /ERROR_LOG_ENABLED=true/g,
   // 模型供需页没开错误日志的提示条：同一个环境变量名原样写（用户在自营站点那边要找这个名字）
   "app/(dashboard)/models/copy.ts": /ERROR_LOG_ENABLED=true/g,
+  // 渠道健康允许最后一路停用开关的强制风险原文（phase1-spec-v2-frozen.md 主人决定②）
+  "app/(dashboard)/channel-health/copy.ts": /\bWebSocket\b/g,
   "app/(dashboard)/stations/station-drawer.tsx": /docker compose|relay-key-agent|RELAY_KEY_AGENT_SECRET|openssl rand -base64 32|deploy\/README\.md|HTTPS/g,
 });
 const leftoverEnglish = (file, text) =>
