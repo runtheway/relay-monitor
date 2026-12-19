@@ -610,27 +610,32 @@ async function activeSocket(t, routes) {
   });
   t.after(() => socket.terminate());
   const state = {};
-  socket.on("upgrade", (response) => { state.requestId = response.headers["x-oneapi-request-id"]; });
+  socket.on("upgrade", (response) => { state.upgradeStatus = response.statusCode; });
   socket.on("close", (code) => { state.closedAt = Date.now(); state.closeCode = code; });
   socket.on("error", () => { state.error = true; });
   socket.on("message", (raw) => {
     let event;
     try { event = JSON.parse(raw.toString()); } catch { state.invalid = true; return; }
     if (event.type === "response.created") state.created = event.response?.id;
-    if (event.type === "response.completed") state.completed = event.response?.id;
+    if (event.type === "response.completed") {
+      state.completed = event.response?.id;
+      state.usage = event.response?.usage;
+    }
     if (["error", "response.failed"].includes(event.type)) state.error = true;
   });
   await once(socket, "open", { signal: AbortSignal.timeout(16000) });
+  assert.equal(state.upgradeStatus, 101);
+  state.sentAt = Date.now();
   socket.send(JSON.stringify(routes.wsMessage));
   await until("WebSocket 实际路由", () => {
     assert.ok(!state.error && !state.invalid && !state.closedAt);
     return state.created && state.completed === state.created;
   }, 30000);
-  assert.ok(state.requestId);
+  assert.ok(Number.isSafeInteger(state.usage?.input_tokens) && Number.isSafeInteger(state.usage.output_tokens));
   return state;
 }
 
-async function verifyBilling(t, rt, routes, startMs, customerIds, rejectedId, attempts, events) {
+async function verifyBilling(t, rt, routes, startMs, customerIds, socket, rejectedId, attempts, events) {
   const { stationId, channelId, group, model, customerTokenId, customerUserId } = routes;
   const own = rt.store.get(stationId);
   const repository = new ReconciliationRepository(rt.pool);
@@ -646,7 +651,14 @@ async function verifyBilling(t, rt, routes, startMs, customerIds, rejectedId, at
   const rows = logs.items.filter((log) => log.type === 2 && Number(log.channel ?? log.channel_id) === channelId);
   assert.ok(!logs.items.some((row) => row.request_id === rejectedId));
   const customers = rows.filter((row) => Number(row.token_id) === customerTokenId);
-  assert.ok(customerIds.every((id) => customers.some((row) => row.request_id === id)));
+  // rc.51 的 101 握手不带请求 ID，首轮 WebSocket 请求在原生消费日志中以 -ws-0 结尾。
+  const socketRows = customers.filter((row) => row.request_id?.endsWith("-ws-0"));
+  assert.equal(socketRows.length, 1);
+  const [turn] = socketRows;
+  assert.ok(turn.created_at * 1000 >= socket.sentAt - 1000 && turn.created_at * 1000 <= socket.closedAt);
+  assert.equal(turn.prompt_tokens, socket.usage.input_tokens);
+  assert.equal(turn.completion_tokens, socket.usage.output_tokens);
+  assert.deepEqual(customers.map((row) => row.request_id).sort(), [...customerIds, turn.request_id].sort());
   assert.ok(customers.every((row) => String(row.user_id) === String(customerUserId) && row.group === group && row.model_name === model));
   const probes = rows.filter((row) => Number(row.token_id) === 0 && OWN_CHANNEL_TEST_TOKEN_NAMES.includes(row.token_name));
   assert.ok(probes.length && probes.every((row) => String(row.user_id) === process.env.BALANCE_TEST_PROBE_USER_ID));
@@ -824,7 +836,7 @@ test("F6/F9 从真实启用渠道触发耗尽停用、营业中断、专测和�
   assert.equal((await read(channelId)).status, 2);
   await until("被停渠道 WebSocket 断流", () => socket.closedAt, 10000);
   assert.ok(socket.closedAt >= send.start && socket.closedAt <= stopped.confirmedAtMs + 10000 && !socket.invalid);
-  t.diagnostic(`渠道 #${channelId} 1→2 changed=true HTTP 200 ${send.requestId}，WebSocket ${socket.requestId} 断开 ${socket.closedAt} 代码 ${socket.closeCode}`);
+  t.diagnostic(`渠道 #${channelId} 1→2 changed=true HTTP 200 ${send.requestId}，WebSocket 101 响应 ${socket.completed} 断开 ${socket.closedAt} 代码 ${socket.closeCode}`);
   const rejectedId = await customerRequest(t, routes, 503);
   const blocked = await preview(channelId);
   assert.ok(blocked.blockedCode && blocked.previewHash === null);
@@ -988,7 +1000,7 @@ test("F6/F9 从真实启用渠道触发耗尽停用、营业中断、专测和�
   t.diagnostic(`渠道 #${channelId} 2→1 changed=true HTTP 200 ${posts(channelId)[1].requestId}，操作回放无重复 POST，专测 ${probes().map((e) => e.requestId).join(",")}`);
   ensureWindow();
   const last = await customerRequest(t, routes, 200);
-  await verifyBilling(t, rt, routes, startMs, [first, socket.requestId, last], rejectedId, attempts, events);
+  await verifyBilling(t, rt, routes, startMs, [first, last], socket, rejectedId, attempts, events);
   const originalModels = saved.testModels;
   const different = originalModels ? null : [model];
   try {
