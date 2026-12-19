@@ -8,7 +8,7 @@ import { ChannelHealthStore, channelHealthSourceId, CHANNEL_HEALTH_RETENTION_MS 
 import { ReconciliationRepository } from "./reconciliation-repository.js";
 import { channelHealthGroupMembers, channelHealthMonitoring, channelSummary, confirmedChannelAttribution, effectiveTestModels } from "./channel-health-view.js";
 import { reconcileChannelHealthAlerts } from "./channel-health-alerts.js";
-import { createChannelHealthActions, sameChannelStop } from "./channel-health-actions.js";
+import { createChannelHealthActions, frozenConfiguration, sameChannelStop } from "./channel-health-actions.js";
 
 const CONCURRENCY = 4;
 const SCAN_INTERVAL_MS = 60000;
@@ -119,7 +119,14 @@ export function createChannelHealth(rt, {
       job.state = "cancelled";
       return;
     }
-    const channel = needsLiveRead ? await actions.read(ctx, job.channelId).catch(() => null) : cached;
+    const managed = job.restore?.item.source === "balance";
+    async function readProbeChannel() {
+      const current = await actions.read(ctx, job.channelId).catch(() => null);
+      if (!managed || !current || frozenConfiguration(current, saved, job.restore.item)) return current;
+      await actions.invalidate(ctx, job.channelId, saved);
+      return null;
+    }
+    const channel = needsLiveRead ? await readProbeChannel() : cached;
     const configHash = channel && (channel.configHash ?? ownChannelConfigHash(channel));
     if (!channel || needsLiveRead && (channel.status !== 2 || job.restore && (
       channel.revision !== job.restore.item.revision || configHash !== job.restore.item.configHash || !sameChannelStop(channel, job.restore.item)))
@@ -130,7 +137,6 @@ export function createChannelHealth(rt, {
     const startRevision = channel.revision;
     job.channelRevision ??= startRevision;
     job.configHash ??= configHash;
-    const managed = job.restore?.item.source === "balance";
     if (managed) {
       job.upstreamStationId = saved.grant.upstreamStationId;
       await actions.prepareProbe(ctx, job);
@@ -141,7 +147,7 @@ export function createChannelHealth(rt, {
       probeUserId: config.channelHealthProbeUserId ?? (ctx.station.userId || ctx.catalogue.ownSource.accountId),
     });
     const finishedAtMs = now();
-    const current = needsLiveRead ? await actions.read(ctx, job.channelId).catch(() => null) : null;
+    const current = needsLiveRead ? await readProbeChannel() : null;
     const afterCtx = context(job.ownStationId);
     const afterChannel = needsLiveRead ? current : afterCtx?.channels.get(job.channelId);
     if (!afterChannel || !afterCtx?.sourceId.equals(job.sourceId) || afterChannel.revision !== startRevision

@@ -28,7 +28,7 @@ import { ensureSchema } from "../db/pool.js";
 import { accumulateBuckets, bucketKeyOf, OWN_CHANNEL_TEST_TOKEN_NAMES } from "../lib/own-log-bucket.js";
 import { balanceEvidence, parseBalanceResponse, queryAccountIdentity, queryNewApiKeyLogPage, queryNewApiStatus, queryOwnChannels, queryOwnChannelRevenue, queryOwnLogWindow, readBalanceEvidence, readOwnChannelById, singleKeyChannel, updateOwnChannelStatus, validBalanceTokenPage, verifyBalanceAdmin } from "../lib/providers.js";
 import { ChannelHealthStore, channelHealthSourceId, signedGrants } from "./channel-health-store.js";
-import { frozenConfiguration, withCurrentCoverage, sameChannelStop, actionRecord, allowsCoverage, beginBalanceObservation, currentBalanceObservation, balanceProbes, balanceTestModels, balanceWriteEpoch, drainPlan } from "./channel-health-actions.js";
+import { stopDigest, frozenConfiguration, withCurrentCoverage, sameChannelStop, actionRecord, allowsCoverage, beginBalanceObservation, currentBalanceObservation, balanceProbes, balanceTestModels, balanceWriteEpoch, drainPlan } from "./channel-health-actions.js";
 import { channelSummary } from "./channel-health-view.js";
 import { balanceFingerprint, balancePool, balanceSlot, readBalanceChannels, readBalanceDirectory, validBalanceSnapshot } from "./key-agent-identify.js";
 import { createChannelHealth } from "./channel-health.js";
@@ -607,7 +607,7 @@ async function nativeStop(t, f, balance, timeout) {
   const item = { channelId: c.id, name: c.name, fromStatus: 1, toStatus: 2, revision: c.revision, configHash: c.configHash,
     state: "sending", requiredModels: [c.testModel], ...(balance && { source: "balance", planId: randomUUID(),
       version: (await state()).balanceVersion, balanceConfig: input.balanceConfig, bindingHash: input.bindingHash,
-      evidence: { pool: input.pool }, plannedGaps: input.combinations.map(p => ({ ...p, level: "unknown" })), actualGaps: [] }) };
+      evidence: { pool: input.pool }, plannedGaps: input.combinations.map(p => ({ ...p, level: "unknown" })), actualGaps: [], retests: [] }) };
   const row = { id: randomUUID(), sourceId, stationId: station.id, ownNamespaceKey: ctx.namespace, action: "drain",
     actor: rt.store.auth.username, sourceActionId: null, status: "pending", items: [item], createdAtMs: Date.now(), updatedAtMs: Date.now() };
   await store.createAction(row);
@@ -631,7 +631,7 @@ async function nativeStop(t, f, balance, timeout) {
     assert.equal(observed.configHash, c.configHash);
     await store.transition(sourceId, c.id, saved => {
       Object.assign(saved.item, { state: "confirmed", ack: "changed", observedStatus: observed.status,
-        statusTime: observed.statusTime, statusReason: observed.statusReason, confirmedAtMs: Date.now() });
+        statusTime: observed.statusTime, stopDigest: stopDigest(observed), confirmedAtMs: Date.now() });
       saved.action.status = "confirmed";
       return { row: saved.action, reference: row.id };
     });
@@ -717,6 +717,12 @@ test("终验 余额治理拒绝未签核值班人，结案重算缺口并在锁�
   await once(receiver, "listening");
   const webhook = await rt.store.addChannel({ type: "webhook", config: { url: "http://127.0.0.1:" + receiver.address().port } });
   try {
+    const conflict = await request("execute", null, { ...input, observedStatus: 1 }, 409);
+    assert.equal(conflict.code, "CHANNEL_STATUS_CHANGED");
+    assert.equal((await f.state()).actionId, stale.id);
+    assert.deepEqual(await store.getAction(ctx.sourceId, stale.id), stale);
+    assert.equal(notices.length, 0);
+    t.diagnostic(`#1 ${stale.id} 回读 2，提交 1 返回 409 ${conflict.code}，保留占用，通知 ${notices.length}`);
     const { action } = await request("execute", null, input);
     await store.updateAction(stale.id, { ...stale, updatedAtMs: Date.now() + 1 });
     const actual = await store.getAction(ctx.sourceId, stale.id);
@@ -761,26 +767,21 @@ test("终验 实读目标在 Agent 两侧变更立即撤权，改回后旧授权
   const current = await f.state();
   const upstream = rt.store.get(input.upstreamStationId);
   const change = nativeConfig(ctx, f.channel);
-  const topic = channel("undici:request:headers");
   let changed = false;
-  function duringRead({ request }) {
+  onHeaders(t, ({ request }) => {
     if (request.origin !== ctx.station.keyAgentUrl || changed) return;
     changed = true;
     change({ auto_ban: 1 });
-  }
+  });
   const observation = beginBalanceObservation(rt, upstream, Date.now());
   const amount = await readBalanceEvidence(upstream);
-  topic.subscribe(duringRead);
   try {
     await assert.rejects(rt.channelHealth.balanceSaved(observation, amount), { code: "SOURCE_BINDING_UNCONFIRMED" });
     assert.ok(changed);
   } finally {
-    topic.unsubscribe(duringRead);
     change({});
   }
-  const saved = await f.state();
-  assert.deepEqual([saved.balanceVersion, saved.grant.invalidated, saved.grant.enabled],
-    [String(BigInt(current.balanceVersion) + 1n), true, false]);
+  const saved = await checkInvalidated(t, f, current);
   await assert.rejects(actions.restoreProbe(ctx, 4, stop.actionId), { code: "RESTORE_NOT_OWNED" });
   await assert.rejects(f.store.configure(ctx.sourceId, 4, saved.balanceVersion, true, false, f.dutyOperator), { code: "BALANCE_APPROVAL_REQUIRED" });
 });
@@ -789,12 +790,15 @@ function nativeConfig(ctx, c) {
   const config = { id: c.id, type: c.type, name: c.name, weight: c.weight, base_url: c.baseUrl,
     group: c.rawGroup, models: c.rawModels, setting: JSON.stringify({ responses_websocket_enabled: c.responsesWebSocket }),
     auto_ban: Number(c.autoBan), test_model: c.testModel };
-  return patch => {
-    const header = "Authorization: " + ctx.station.accessToken + "\nNew-Api-User: " + ctx.station.userId;
-    const result = execFileSync("curl", ["-fsS", "--noproxy", "*", "--cacert", process.env.NODE_EXTRA_CA_CERTS,
-      "-X", "PUT", "-H", "@-", "--json", JSON.stringify({ ...config, ...patch }), ctx.station.baseUrl + "/api/channel/"], { input: header });
-    assert.ok(JSON.parse(result).success);
-  };
+  return patch => nativeRequest(ctx, "PUT", "channel/", { ...config, ...patch });
+}
+
+function nativeRequest(ctx, method, path, body, proof) {
+  const header = "Authorization: " + ctx.station.accessToken + "\nNew-Api-User: " + ctx.station.userId
+    + (proof ? "\nX-Security-Proof: " + proof : "");
+  const result = execFileSync("curl", ["-fsS", "--noproxy", "*", "--cacert", process.env.NODE_EXTRA_CA_CERTS,
+    "-X", method, "-H", "@-", "--json", JSON.stringify(body), ctx.station.baseUrl + "/api/" + path], { input: header });
+  assert.ok(JSON.parse(result).success);
 }
 
 test("终验 恢复末次详情的测试模型和自动禁用均须匹配停前冻结摘要", async t => {
@@ -819,6 +823,221 @@ test("终验 恢复末次详情的测试模型和自动禁用均须匹配停前�
   }
   assert.equal((await f.state()).grant.invalidated, true);
 });
+
+function onHeaders(t, handle) {
+  const topic = channel("undici:request:headers");
+  topic.subscribe(handle);
+  t.after(() => topic.unsubscribe(handle));
+}
+
+async function checkInvalidated(t, f, prior) {
+  const saved = await f.state();
+  assert.deepEqual([saved.balanceVersion, saved.grant.invalidated, saved.grant.enabled],
+    [String(BigInt(prior.balanceVersion) + 1n), true, false]);
+  t.diagnostic(`#${f.channel.id} 撤权 ${prior.balanceVersion}→${saved.balanceVersion}，当前引用 ${saved.actionId}`);
+  return saved;
+}
+
+test("终验 Agent 两侧前序状态变化与多目标配置变更并存，全部变化目标撤权", async t => {
+  const a = await regressionSource(t, 7), b = await regressionSource(t, 8);
+  const { ctx, rt, input } = a;
+  await nativeStop(t, a, true, false);
+  await nativeStop(t, b, true, false);
+  const prior = await Promise.all([a.state(), b.state()]);
+  const upstream = rt.store.get(input.upstreamStationId);
+  const changeA = nativeConfig(ctx, a.channel), changeB = nativeConfig(ctx, b.channel);
+  assert.equal((await a.actions.read(ctx, 1)).name, "gov79-1");
+  let changed = false;
+  onHeaders(t, ({ request }) => {
+    if (request.origin !== ctx.station.keyAgentUrl || changed) return;
+    changed = true;
+    nativeRequest(ctx, "POST", "channel/1/status", { status: 2 });
+    changeA({ test_model: "gpt-4o" });
+    changeB({ auto_ban: 1 });
+  });
+  try {
+    const observation = beginBalanceObservation(rt, upstream, Date.now());
+    const amount = await readBalanceEvidence(upstream);
+    await assert.rejects(rt.channelHealth.balanceSaved(observation, amount), { code: "SOURCE_BINDING_UNCONFIRMED" });
+    assert.ok(changed);
+  } finally {
+    changeA({});
+    changeB({});
+    await updateOwnChannelStatus(ctx.station, 1, 1);
+  }
+  for (const [index, f] of [a, b].entries()) assert.equal((await checkInvalidated(t, f, prior[index])).actionId, null);
+});
+
+async function probeResult(f, stop) {
+  const id = f.channel.id;
+  await until("本机探测限流恢复", () => !ownProbeRestriction(f.ctx.station.baseUrl), 190000, 500);
+  const { jobId } = await f.request("submit", id, { restoreActionId: stop.actionId }, 202);
+  return until("专测结束", async () => {
+    const job = await f.request("job", id, { jobId });
+    return !["queued", "running", "waiting"].includes(job.state) && job;
+  }, 45000, 50);
+}
+
+for (const [id, stage, patch] of [[9, "前", { test_model: "gpt-4o" }], [10, "后", { auto_ban: 1 }]]) {
+  test(`终验 专测${stage}直接详情变化，目录复核前改回仍撤权并取消资格`, async t => {
+    const f = await regressionSource(t, id);
+    const stop = await nativeStop(t, f, true, false), prior = await f.state();
+    const change = nativeConfig(f.ctx, f.channel);
+    let changed = false, reverted = false, probes = 0;
+    onHeaders(t, ({ request }) => {
+      if (request.origin !== f.ctx.station.baseUrl || reverted) return;
+      const detail = request.path === "/api/channel/" + id;
+      const probe = request.path.startsWith("/api/channel/test/" + id + "?");
+      if (probe) probes++;
+      if (!changed && (stage === "前" ? detail : probe)) {
+        change(patch);
+        changed = true;
+      } else if (changed && detail) {
+        change({});
+        reverted = true;
+      }
+    });
+    try {
+      const job = await probeResult(f, stop);
+      assert.ok(reverted);
+      assert.equal(probes, stage === "前" ? 0 : 1);
+      assert.equal(job.state, "cancelled");
+      const saved = await checkInvalidated(t, f, prior);
+      assert.equal(saved.actionId, null);
+      const { items: [item] } = await f.store.getAction(f.ctx.sourceId, stop.actionId);
+      assert.ok(!item.retests.some(r => r.success));
+      assert.ok(frozenConfiguration(await f.actions.read(f.ctx, id), prior, item));
+      await assert.rejects(f.actions.restoreProbe(f.ctx, id, stop.actionId), { code: "RESTORE_NOT_OWNED" });
+    } finally {
+      if (!reverted) change({});
+    }
+  });
+}
+
+async function readyRestore(t, id) {
+  const f = await regressionSource(t, id);
+  const stop = await nativeStop(t, f, true, false);
+  const job = await probeResult(f, stop);
+  assert.equal(job.state, "complete");
+  const { previewHash, blockedCode } = await f.request("preview", null, { action: "restore", channelIds: [id] });
+  assert.ok(previewHash, blockedCode);
+  const execute = () => f.request("execute", null, { previewHash, confirmed: true, intentVerified: true,
+    windowVerified: true, dutyOperator: f.dutyOperator });
+  return { ...f, stop, execute };
+}
+
+for (const [id, field, expected] of [[13, "代次", "BALANCE_VERSION_CONFLICT"], [14, "引用", "CHANNEL_ACTION_BUSY"]]) {
+  test(`终验 sending 已提交，等待执行者检查时${field}失效，中止原生恢复`, async t => {
+    const f = await readyRestore(t, id);
+    const { store, ctx, pool, rt } = f;
+    const events = traceTransport(t, ctx.station.baseUrl, null, null);
+    const lock = randomUUID(), blocker = await pool.getConnection();
+    await blocker.query("SELECT GET_LOCK(?, 0)", [lock]);
+    let waiting, invalidation;
+    onHeaders(t, ({ request }) => {
+      if (!waiting && request.path === "/api/channel/" + id && rt._channelHealthActionLocks?.has(ctx.station.id)) {
+        waiting = store.lease.query("SELECT GET_LOCK(?, 15)", [lock]);
+      }
+    });
+    const result = f.execute();
+    try {
+      const saved = await Promise.race([result, until("提交 sending", async () => {
+        const state = await f.state();
+        return state.actionId !== f.stop.actionId && state;
+      }, 10000, 10)]);
+      assert.ok(waiting);
+      const row = await store.getAction(ctx.sourceId, saved.actionId);
+      assert.equal(row.items[0].state, "sending");
+      if (field === "代次") {
+        await store.configure(ctx.sourceId, id, saved.balanceVersion, false, false, "system", true);
+      } else {
+        const locked = rt._channelHealthActionLocks.get(ctx.station.id);
+        invalidation = f.actions.invalidate(ctx, id, saved);
+        assert.notEqual(rt._channelHealthActionLocks.get(ctx.station.id), locked);
+        await pool.query("UPDATE channel_health_state SET balance_action_id = NULL WHERE source_id = ? AND channel_id = ?",
+          [ctx.sourceId, id]);
+      }
+    } finally {
+      await blocker.query("SELECT RELEASE_LOCK(?)", [lock]);
+      blocker.release();
+      await waiting;
+    }
+    const { action } = await result;
+    await invalidation;
+    assert.equal((await f.state()).grant.invalidated, true);
+    assert.deepEqual([action.status, action.items[0].code], ["failed", expected]);
+    assert.equal((await f.state()).actionId, null);
+    assert.equal((await f.actions.read(ctx, id)).status, 2);
+    assert.equal(events.filter(e => e.method === "POST" && e.path.endsWith("/status")).length, 0);
+    t.diagnostic(`#${id} ${action.id} ${expected}，状态 POST 0 次`);
+  });
+}
+
+for (const [id, rejected] of [[11, false], [12, true]]) {
+  test(`终验 恢复 POST ${rejected ? "明确拒绝" : "成功"}后详情变化，目录失败仍撤权并${rejected ? "清除原停用引用" : "保留未决引用"}`, async t => {
+    const f = await readyRestore(t, id);
+    const { ctx } = f;
+    const { station } = ctx;
+    const prior = await f.state(), change = nativeConfig(ctx, f.channel);
+    const events = traceTransport(t, station.baseUrl, null, null);
+    let disable, enable;
+    if (rejected) {
+      required(["BALANCE_TEST_REGRESSION_ADMIN_PASSWORD"]);
+      const userId = Number(process.env.BALANCE_ADMIN_USER_ID);
+      const headers = { Authorization: station.accessToken, "New-Api-User": station.userId, "Content-Type": "application/json" };
+      const account = await fetch(station.baseUrl + "/api/user/" + userId, { headers, redirect: "error" });
+      assert.equal((await account.json()).data.username, "govwrite");
+      const permission = async action => {
+        const res = await fetch(station.baseUrl + "/api/verify", { method: "POST", headers, redirect: "error",
+          body: JSON.stringify({ method: "password", password: process.env.BALANCE_TEST_REGRESSION_ADMIN_PASSWORD,
+            scope: "admin.user.manage", context: { user_id: userId, action } }) });
+        const { data } = await res.json();
+        assert.ok(data.proof_token);
+        return () => nativeRequest(ctx, "POST", "user/manage", { id: userId, action }, data.proof_token);
+      };
+      disable = await permission("disable");
+      enable = await permission("enable");
+    }
+    let changed = false, reverted = false, disconnected = false;
+    onHeaders(t, ({ request }) => {
+      if (request.origin !== station.baseUrl || reverted) return;
+      if (request.path === "/api/channel/" + id + "/status") {
+        change({ auto_ban: 1 });
+        changed = true;
+      } else if (request.path === "/api/channel/" + id) {
+        if (changed) {
+          change({});
+          reverted = true;
+        } else if (f.rt._channelHealthActionLocks?.has(station.id)) disable?.();
+      }
+    });
+    const cut = ({ request, socket }) => {
+      if (reverted && request.origin === station.keyAgentUrl) {
+        disconnected = true;
+        socket.destroy();
+      }
+    };
+    const topic = channel("undici:client:sendHeaders");
+    topic.subscribe(cut);
+    try {
+      const { action } = await f.execute();
+      assert.ok(reverted && disconnected);
+      const post = events.find(e => e.path === "/api/channel/" + id + "/status");
+      assert.ok(post.requestId);
+      const item = action.items[0];
+      t.diagnostic(`#${id} POST ${post.requestId} ${item.ack}，回读 ${item.observedStatus}，${item.state}`);
+      assert.deepEqual([item.ack, item.observedStatus, item.state],
+        rejected ? ["rejected", 2, "failed"] : ["changed", 1, "unconfirmed"]);
+      const saved = await checkInvalidated(t, f, prior);
+      assert.equal(saved.actionId, rejected ? null : action.id);
+      await assert.rejects(f.actions.restoreProbe(ctx, id, f.stop.actionId), { code: "RESTORE_NOT_OWNED" });
+    } finally {
+      topic.unsubscribe(cut);
+      enable?.();
+      if (changed && !reverted) change({});
+    }
+  });
+}
 
 async function operatorDecision(routes, actionId, operation, deadline, since) {
   console.log(`等待隔离值班人核验 ${operation}，原动作 ${actionId}，请在指定确认文件提交本次决定`);
