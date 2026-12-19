@@ -1,18 +1,33 @@
 import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import assert from "node:assert/strict";
+import { channel } from "node:diagnostics_channel";
+import { setTimeout as delay } from "node:timers/promises";
+import { once } from "node:events";
+import WebSocket from "next/dist/compiled/ws/index.js";
 import { randomUUID } from "node:crypto";
 import { readFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import mysql from "mysql2/promise";
 import { Store, stationBusinessVersion } from "../db/store.js";
+import { ownProbeRestriction } from "../lib/own-request-budget.js";
+import { readOwnAdminDirectory } from "./own-helpers.js";
+import { redactDiagnostic } from "../lib/connection-test.js";
+import { History } from "../db/history.js";
+import { loadSecretKey } from "../db/secrets.js";
+import { SessionManager, verifyPassword } from "../lib/auth.js";
+import { OwnLogStore } from "./own-log-store.js";
+import { ReconciliationRepository } from "./reconciliation-repository.js";
+import { createReconciliationModule } from "./reconciliation.js";
+import { createUpstreamKeyLogReader } from "./upstream-key-log.js";
+import { refreshStation } from "./refresh.js";
 import { ensureSchema } from "../db/pool.js";
-import { accumulateBuckets, OWN_CHANNEL_TEST_TOKEN_NAMES } from "../lib/own-log-bucket.js";
-import { balanceEvidence, parseBalanceResponse, queryAccountIdentity, queryOwnLogWindow, readBalanceEvidence, readOwnChannelById, verifyBalanceAdmin } from "../lib/providers.js";
+import { accumulateBuckets, bucketKeyOf, OWN_CHANNEL_TEST_TOKEN_NAMES } from "../lib/own-log-bucket.js";
+import { balanceEvidence, parseBalanceResponse, queryAccountIdentity, queryNewApiKeyLogPage, queryNewApiStatus, queryOwnChannels, queryOwnChannelRevenue, queryOwnLogWindow, readBalanceEvidence, readOwnChannelById, singleKeyChannel, validBalanceTokenPage, verifyBalanceAdmin } from "../lib/providers.js";
 import { ChannelHealthStore, channelHealthSourceId, signedGrants } from "./channel-health-store.js";
-import { actionRecord, allowsCoverage, beginBalanceObservation, currentBalanceObservation, balanceProbes, balanceTestModels, balanceWriteEpoch, drainPlan } from "./channel-health-actions.js";
-import { balancePool, validBalanceSnapshot } from "./key-agent-identify.js";
+import { sameChannelStop, actionRecord, allowsCoverage, beginBalanceObservation, currentBalanceObservation, balanceProbes, balanceTestModels, balanceWriteEpoch, drainPlan } from "./channel-health-actions.js";
+import { balanceFingerprint, balancePool, balanceSlot, validBalanceSnapshot } from "./key-agent-identify.js";
 import { createChannelHealth } from "./channel-health.js";
 import { createChannelOnboardingModule } from "./channel-onboarding.js";
 import { handleChannelHealth } from "../app/api/channel-health/handler.js";
@@ -71,6 +86,34 @@ test("Agent 只接受本轮非过期 200，时差及消费年龄含边界", () =
   for (const bad of [{ status: 304 }, { stale: true }, { readAt: null }]) {
     assert.equal(validBalanceSnapshot({ ...snapshot, ...bad }, 9999, 10001, 10001), false);
   }
+});
+
+test("使用已有指纹向量核实同池不同 Key，拒绝单掩码、缺页、多槽及未声明单 Key", async () => {
+  const vectors = JSON.parse(await readFile(new URL("../lib/key-fingerprint.vectors.json", import.meta.url), "utf8"));
+  const { fingerprintKey } = deriveAgentKeys(vectors.secret);
+  const refs = new Map();
+  for (const [i, tokenId] of [[0, 335], [12, 334]]) {
+    const key = vectors.keys[i];
+    assert.equal(balanceFingerprint(key.mask, fingerprintKey), null);
+    assert.equal(balanceFingerprint(key.input, fingerprintKey), key.fingerprint);
+    refs.set(key.fingerprint, { pool: "up", tokenId });
+  }
+  const slot = (info, keys) => balanceSlot({ singleKey: singleKeyChannel(info) }, { keys }, keys.map((k) => refs.get(k.f)));
+  const first = { i: 0, f: vectors.keys[0].fingerprint };
+  const other = { i: 0, f: vectors.keys[12].fingerprint };
+  const info = { is_multi_key: false };
+  assert.deepEqual([first, other].map((key) => slot(info, [key]).tokenId), [335, 334]);
+  for (const value of [null, {}, { is_multi_key: true }, { is_multi_key: "false" }, { is_multi_key: 0 }]) {
+    assert.ok(!slot(value, [first]));
+  }
+  for (const keys of [[], [first, other], [{ ...first, i: 1 }], [{ i: 0, m: vectors.keys[0].mask }]]) {
+    assert.ok(!slot(info, keys));
+  }
+  const page = (data) => validBalanceTokenPage({ success: true, data }, 1, 100);
+  assert.ok(page({ page: 2, total: 100, items: [] }));
+  assert.ok(!page({ page: 2, total: 101, items: [] }));
+  assert.ok(!page({ page: 3, total: 100, items: [] }));
+  assert.ok(!page({ page: 2, items: [] }));
 });
 
 test("跨 8 项的计划一次移除，未核实备选与已知无备选分开", () => {
@@ -180,6 +223,119 @@ function isolatedDatabase(t) {
   return pool;
 }
 
+const loadStore = (pool) => new Store(pool, { secretKey: loadSecretKey({ RELAY_SECRET_KEY: process.env.BALANCE_TEST_SECRET_KEY }) }).load();
+const readInput = async (name) => JSON.parse(await readFile(process.env[name], "utf8"));
+async function grantInputs() {
+  required(["BALANCE_TEST_SNAPSHOT", "BALANCE_TEST_APPROVAL"]);
+  const raw = await readFile(process.env.BALANCE_TEST_SNAPSHOT, "utf8");
+  const approval = await readInput("BALANCE_TEST_APPROVAL");
+  return { raw, approval, ...signedGrants(raw, approval) };
+}
+
+function indexBy(rows, fields) {
+  const result = new Map(rows.map((row) => {
+    const key = fields.map((field) => row[field]);
+    assert.ok(key.every((value) => value != null));
+    return [JSON.stringify(key), row];
+  }));
+  assert.ok(result.size > 0 && result.size === rows.length);
+  return result;
+}
+
+function sameRecords(name, before, after) {
+  assert.equal(before.size, after.size, name);
+  for (const [key, row] of before) assert.ok(isDeepStrictEqual(row, after.get(key)), `${name} 主键 ${key} 内容变化`);
+}
+
+async function accounting(pool, input) {
+  const { stationId, nowMs, window, logs, adminUsers, rules, rates } = input;
+  const { startMs, endMs, timezone } = window;
+  assert.ok([startMs, endMs, nowMs].every(Number.isSafeInteger) && startMs < endMs && endMs < nowMs);
+  const store = await loadStore(pool), own = store.get(stationId);
+  assert.ok(own?.isOwn && own.resoldAdminKeys.length && adminUsers.length && logs.length);
+  const [storedRates] = await pool.query("SELECT DATE_FORMAT(rate_day, '%Y-%m-%d') day, cny_per_usd rate FROM usd_cny_rates ORDER BY rate_day DESC");
+  const actualRates = storedRates.map(({ day, rate }) => ({ day, rate: Number(rate) }));
+  sameRecords("汇率", indexBy(rates, ["day"]), indexBy(actualRates, ["day"]));
+  store.setExchangeRates(actualRates);
+  const repo = new ReconciliationRepository(pool);
+  const actualRules = (await repo.listRules({ includeArchived: true })).filter((rule) => rule.ownStationId === stationId);
+  const byRule = indexBy(actualRules, ["id"]);
+  sameRecords("冻结规则", indexBy(rules, ["id"]), byRule);
+  const ids = rules.map((rule) => rule.id);
+  const adminSet = new Set(adminUsers), resoldKeys = own.resoldAdminKeys;
+  assert.ok(logs.every((r) => Number.isSafeInteger(r.created_at) && r.created_at * 1000 >= startMs && r.created_at * 1000 < endMs
+    && Number.isSafeInteger(r.quota) && !/\*\*\*|\[REDACTED\]|…|\.\.\./i.test([r.username, r.token_name, r.model_name].join(" "))));
+  const buckets = accumulateBuckets(logs, { adminSet, resoldKeys });
+  const persisted = await new OwnLogStore(pool).listBuckets(stationId, startMs, endMs);
+  sameRecords("消费小时桶", buckets, new Map(persisted.map((row) => [bucketKeyOf(row), row])));
+  const paid = logs.filter((r) => r.type === 2);
+  const resold = (row) => resoldKeys.some((key) => row.username === key.username && row.token_name.toLowerCase() === key.tokenName.toLowerCase());
+  assert.ok(paid.length < logs.length && paid.some((row) => adminSet.has(row.username) && resold(row) && row.quota > 0));
+  const customers = paid.filter((r) => adminSet.has(r.username) ? resold(r)
+    : !(Number(r.token_id) === 0 && OWN_CHANNEL_TEST_TOKEN_NAMES.includes(r.token_name)));
+  assert.equal(persisted.reduce((n, b) => n + b.quota - b.adminQuota - b.testQuota, 0), customers.reduce((n, r) => n + r.quota, 0));
+  assert.ok(persisted.some((b) => b.adminQuota > 0) && persisted.some((b) => b.testQuota > 0));
+  assert.equal(persisted.reduce((n, b) => n + b.quota, 0), paid.reduce((n, r) => n + r.quota, 0));
+  const rt = { pool, store };
+  rt.channelOnboarding = await createChannelOnboardingModule(rt).load();
+  const page = await createReconciliationModule(rt).profitPage({ preset: "custom", startMs, endMs },
+    { cacheOnly: true, passive: true, nowMs, ownStationId: stationId });
+  assert.ok(page.range.startMs === startMs && page.range.endMs === endMs && page.range.timezone === timezone);
+  assert.ok(page.financialSummary.complete && page.financialSummary.fixedCostCny > 0
+    && page.rows.some((r) => r.counted && r.billingComplete && r.keys.length));
+  const tables = {
+    segments: ["reconciliation_rule_segments", ["id"], "rule_id IN (?)", [ids]],
+    segmentKeys: ["reconciliation_segment_keys", ["segment_id", "upstream_station_id", "token_id"],
+      "segment_id IN (SELECT id FROM reconciliation_rule_segments WHERE rule_id IN (?))", [ids]],
+    snapshots: ["reconciliation_snapshots", ["id"], "rule_id IN (?)", [ids]],
+    ledger: ["reconciliation_ledger", ["rule_id", "bill_date", "revision"], "rule_id IN (?)", [ids]],
+    keys: ["reconciliation_ledger_keys", ["rule_id", "bill_date", "revision", "token_id"], "rule_id IN (?)", [ids]],
+    fixed: ["reconciliation_fixed_cost_days", ["station_id", "bill_date"], "basis = 'fixed'", []],
+  };
+  const result = { rules: byRule, buckets, profit: indexBy(page.rows, ["rowKey"]),
+    summary: new Map([["summary", page.financialSummary]]) };
+  for (const [name, [table, columns, filter, args]] of Object.entries(tables)) {
+    const [rows] = await pool.query({ sql: `SELECT * FROM ${table} WHERE ${filter} LIMIT 100001`,
+      dateStrings: true, supportBigNumbers: true, bigNumberStrings: true }, args);
+    assert.ok(rows.length <= 100000);
+    result[name] = indexBy(rows, columns);
+  }
+  return result;
+}
+
+let frozen;
+async function compareAccounting(t, pool, phase) {
+  const actual = await accounting(pool, frozen.input);
+  for (const [name, records] of Object.entries(frozen.before)) sameRecords(phase + name, records, actual[name]);
+  t.diagnostic(phase + "逐主键一致 " + Object.entries(actual).map(([name, rows]) => name + "=" + rows.size).join(" "));
+}
+
+// 必须在其余用例首次 ensureSchema 之前取数，旧库由同一份已初始化的隔离备份恢复。
+test("F8 冻结库实读历史利润、分段、快照、账本、固定成本与 Key，跨迁移和治理逐主键比较", async (t) => {
+  required(["BALANCE_TEST_ACCOUNTING"]);
+  const input = await readInput("BALANCE_TEST_ACCOUNTING");
+  const pool = isolatedDatabase(t);
+  const columns = async () => (await pool.query(`SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE()
+    AND table_name = 'channel_health_state' AND column_name IN ('balance_grant','balance_version','balance_action_id')`))[0].length;
+  assert.equal(await columns(), 0, "须从未加治理列的已初始化冻结库开始");
+  const [[{ existing }]] = await pool.query(`SELECT COUNT(*) existing FROM information_schema.columns
+    WHERE table_schema = DATABASE() AND table_name = 'channel_health_state' AND column_name IN ('source_id','channel_id','state_json')`);
+  assert.equal(existing, 3, "缺少初始化后的旧版渠道健康表");
+  const before = await accounting(pool, input);
+  frozen = { input, before };
+  await ensureSchema(pool);
+  assert.equal(await columns(), 3);
+  await compareAccounting(t, pool, "迁移后");
+  const { raw, approval, sourceId } = await grantInputs();
+  assert.equal(approval.stationId, input.stationId);
+  const store = new ChannelHealthStore(pool);
+  await store.importGrants(raw, approval);
+  const [id, saved] = [...await store.states(sourceId)].find(([, s]) => s.grant?.models);
+  await store.configure(sourceId, id, saved.balanceVersion, false, false, approval.approver);
+  await compareAccounting(t, pool, "录入和撤权后");
+  frozen.imported = true;
+});
+
 test("隔离 MySQL 8 重复迁移、原子回滚、单执行者、无审批拒绝、清站与接口校验", async (t) => {
   const pool = isolatedDatabase(t);
   const [[version]] = await pool.query("SELECT VERSION() version");
@@ -195,7 +351,7 @@ test("隔离 MySQL 8 重复迁移、原子回滚、单执行者、无审批拒�
   assert.deepEqual(await store.activeGrants(source, "unused"), []);
   assert.deepEqual(await store.currentActions(source), []);
   await store.assertDrained(id);
-  const rt = { pool, store: await new Store(pool).load() };
+  const rt = { pool, store: await loadStore(pool) };
   rt.channelOnboarding = createChannelOnboardingModule(rt);
   rt.channelHealth = createChannelHealth(rt, { store });
   const own = rt.store.list().find((station) => station.isOwn);
@@ -269,87 +425,558 @@ test("签核快照按原始 ID 核对，替换一项即拒绝", async () => {
   }
 });
 
-test("真实供应商与 HTTPS Agent 现读", async () => {
-  required(["BALANCE_TEST_SUPPLIER", "BALANCE_TEST_AGENT_URL", "BALANCE_TEST_AGENT_SECRET"]);
-  const station = JSON.parse(await readFile(process.env.BALANCE_TEST_SUPPLIER, "utf8"));
+test("真实供应商身份与可用额现读", async () => {
+  required(["BALANCE_TEST_SUPPLIER"]);
+  const station = await readInput("BALANCE_TEST_SUPPLIER");
   assert.ok(station.baseUrl.startsWith("https://") && balancePool(station));
   const identity = await queryAccountIdentity(station, { redirect: "manual" });
   assert.ok(identity.accountId === String(station.verifiedIdentity.accountId));
   assert.ok(await readBalanceEvidence(station));
+});
+
+test("HTTPS Agent 实读、条件请求和禁止复用 304", async (t) => {
+  required(["BALANCE_TEST_AGENT_URL", "BALANCE_TEST_AGENT_SECRET"]);
+  const client = { url: process.env.BALANCE_TEST_AGENT_URL, token: deriveAgentKeys(process.env.BALANCE_TEST_AGENT_SECRET).token,
+    fetchImpl: (url, init) => fetch(url, { ...init, redirect: "error", cache: "no-store" }) };
+  assert.ok(process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0");
   const start = Date.now();
-  const result = await fetchKeyAgentSnapshot({ url: process.env.BALANCE_TEST_AGENT_URL,
-    token: deriveAgentKeys(process.env.BALANCE_TEST_AGENT_SECRET).token, fresh: true,
-    fetchImpl: (url, init) => fetch(url, { ...init, redirect: "error", cache: "no-store" }) });
-  assert.ok(validBalanceSnapshot(result, start, Date.now(), Date.now()));
+  const result = await fetchKeyAgentSnapshot({ ...client, fresh: true });
+  assert.ok(validBalanceSnapshot(result, start, Date.now(), Date.now()) && result.etag);
+  const cached = await fetchKeyAgentSnapshot({ ...client, etag: result.etag });
+  assert.equal(cached.status, 304);
+  assert.ok(!validBalanceSnapshot(cached, start, Date.now(), Date.now()));
+  const next = Date.now();
+  const fresh = await fetchKeyAgentSnapshot({ ...client, fresh: true });
+  assert.ok(validBalanceSnapshot(fresh, next, Date.now(), Date.now()) && fresh.readAt > result.readAt);
+  t.diagnostic(`/keys HTTPS 200→304→200，${fresh.channels.length} 条渠道，readAt=${fresh.readAt}`);
 });
 
-test("冻结账务基线按主键逐行核对", async (t) => {
-  required(["BALANCE_TEST_ACCOUNTING"]);
-  const data = JSON.parse(await readFile(process.env.BALANCE_TEST_ACCOUNTING, "utf8"));
-  for (const key of ["logs", "rules", "rates", "window"]) assert.ok(data[key]);
-  const pool = isolatedDatabase(t);
-  const ruleIds = data.rules.map((rule) => rule.id);
-  assert.ok(ruleIds.length && ruleIds.every((id) => typeof id === "string" && id.length));
-  const tables = {
-    segments: ["reconciliation_rule_segments", ["id"]], snapshots: ["reconciliation_snapshots", ["id"]],
-    ledger: ["reconciliation_ledger", ["rule_id", "bill_date", "revision"]],
-    keys: ["reconciliation_ledger_keys", ["rule_id", "bill_date", "revision", "token_id"]],
+async function until(name, read, timeout = 120000, interval = 400) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const result = await read();
+    if (result) return result;
+    await delay(interval);
+  }
+  assert.fail(name + " 超时");
+}
+
+function traceTransport(t, baseUrl, timeoutId) {
+  const events = [], pending = new Map();
+  const watch = (name, handler) => {
+    const topic = channel("undici:" + name);
+    topic.subscribe(handler);
+    t.after(() => topic.unsubscribe(handler));
   };
-  for (const [name, [table, columns]] of Object.entries(tables)) {
-    const [rows] = await pool.query({ sql: `SELECT * FROM ${table} WHERE rule_id IN (?) LIMIT 100000`,
-      dateStrings: true, supportBigNumbers: true, bigNumberStrings: true }, [ruleIds]);
-    assert.ok(rows.length > 0 && rows.length < 100000 && rows.length === Object.keys(data.governed[name]).length);
-    for (const row of rows) {
-      const pk = JSON.stringify(columns.map((column) => row[column]));
-      assert.ok(isDeepStrictEqual(row, data.governed[name][pk]), `${name} 与隔离库不符`);
+  watch("client:sendHeaders", ({ request, socket }) => {
+    const path = new URL(request.path, request.origin).pathname;
+    if (new URL(request.origin).origin !== baseUrl || !path.startsWith("/api/")) return;
+    const event = { method: request.method, path, start: Date.now() };
+    events.push(event);
+    pending.set(request, event);
+    // 只阻断指定实发 POST 的回包，保留服务器处理及客户端自身的超时和回读。
+    if (timeoutId && request.method === "POST" && path === `/api/channel/${timeoutId}/status`) {
+      socket.removeAllListeners("readable");
+      socket.pause();
+      timeoutId = null;
     }
-  }
-  for (const key of ["profit", "segments", "snapshots", "ledger", "keys"]) {
-    const rows = data.before[key];
-    assert.ok(Object.keys(rows).length && !/\*\*\*|\[REDACTED\]|…|\.\.\./i.test(JSON.stringify(rows)));
-    for (const after of [data.migrated, data.governed]) {
-      assert.equal(Object.keys(after[key]).length, Object.keys(rows).length);
-      for (const pk of Object.keys(rows)) assert.ok(isDeepStrictEqual(after[key][pk], rows[pk]), `${key} 主键内容变化`);
-    }
-  }
-});
+  });
+  watch("request:headers", ({ request, response }) => {
+    const event = pending.get(request);
+    if (!event) return;
+    event.status = response.statusCode;
+    const index = response.headers.findIndex((key, i) => i % 2 === 0 && key.toString().toLowerCase() === "x-oneapi-request-id");
+    event.requestId = index < 0 ? null : response.headers[index + 1].toString();
+    pending.delete(request);
+  });
+  watch("request:error", ({ request }) => {
+    const event = pending.get(request);
+    if (event) event.errorAfterMs = Date.now() - event.start;
+    pending.delete(request);
+  });
+  return events;
+}
 
-test("隔离同镜像、独立授权、原生状态回读、复测日志与客户路由", async (t) => {
-  required(["BALANCE_ADMIN_BASE_URL", "BALANCE_ADMIN_USER_ID", "BALANCE_ADMIN_TOKEN", "BALANCE_TEST_CUSTOMER_TOKEN",
-    "BALANCE_TEST_PROBE_TOKEN", "BALANCE_TEST_PROBE_USER_ID", "BALANCE_TEST_ROUTES", "BALANCE_WRITE_DISABLED"]);
+test("F6 隔离 rc.51 原生管理员自查、目录实读和未授权访问", async (t) => {
+  required(["BALANCE_ADMIN_BASE_URL", "BALANCE_ADMIN_USER_ID", "BALANCE_ADMIN_TOKEN"]);
   const baseUrl = process.env.BALANCE_ADMIN_BASE_URL;
-  assert.ok(baseUrl.startsWith("https://") && balanceWriteEpoch());
-  const routes = JSON.parse(await readFile(process.env.BALANCE_TEST_ROUTES, "utf8"));
-  assert.ok(routes.isolated === true && routes.baseUrl === baseUrl && routes.channelId && routes.model && routes.group);
+  const base = new URL(baseUrl);
+  assert.ok(base.origin === baseUrl && base.protocol === "https:" && process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0");
+  if (base.hostname !== "127.0.0.1") {
+    required(["BALANCE_TEST_ROUTES"]);
+    const routes = await readInput("BALANCE_TEST_ROUTES");
+    assert.ok(routes.isolated === true && routes.baseUrl === baseUrl);
+  }
+  const admin = { baseUrl, userId: process.env.BALANCE_ADMIN_USER_ID, accessToken: process.env.BALANCE_ADMIN_TOKEN };
+  const events = traceTransport(t, baseUrl);
   const status = await fetch(baseUrl + "/api/status", { redirect: "error" });
   assert.equal((await status.json()).data.version, "v1.0.0-rc.51");
-  assert.equal(new Set([process.env.BALANCE_ADMIN_TOKEN, process.env.BALANCE_TEST_CUSTOMER_TOKEN, process.env.BALANCE_TEST_PROBE_TOKEN]).size, 3);
-  const admin = { baseUrl, userId: process.env.BALANCE_ADMIN_USER_ID, accessToken: process.env.BALANCE_ADMIN_TOKEN };
+  const unauthorized = await fetch(baseUrl + "/api/channel/", { redirect: "error" });
+  assert.ok([401, 403].includes(unauthorized.status));
   await verifyBalanceAdmin(admin);
-  const pool = isolatedDatabase(t), store = new ChannelHealthStore(pool);
-  const sourceId = channelHealthSourceId(routes.stationId, routes.namespace);
-  const drain = await store.getAction(sourceId, routes.drainActionId);
-  const restore = await store.getAction(sourceId, routes.restoreActionId);
-  assert.ok(drain?.action === "drain" && restore?.action === "restore" && restore.sourceActionId === drain.id);
-  const target = (row) => row.items.find((item) => item.channelId === routes.channelId && item.source === "balance");
-  const stopped = target(drain), restored = target(restore);
-  for (const [item, from, to] of [[stopped, 1, 2], [restored, 2, 1]]) {
-    assert.equal(item.fromStatus, from);
-    assert.equal(item.observedStatus, to);
-    assert.equal(item.ack, "changed");
-    assert.equal(item.state, "confirmed");
+  const channels = await queryOwnChannels(admin, { fresh: true });
+  assert.ok(channels.totalValidated && events.length >= 4 && events.every((e) => e.requestId));
+  t.diagnostic(`管理员 #${admin.userId}，目录 ${channels.length} 项，${events.map((e) => [e.path, e.status, e.requestId].join(" ")).join("，")}`);
+});
+
+async function consoleClient(pool, routes) {
+  const store = await loadStore(pool), auth = store.auth;
+  assert.ok(!auth.isDefault && await verifyPassword(process.env.BALANCE_TEST_RELAY_PASSWORD, auth.salt, auth.hash));
+  const sessions = new SessionManager(null);
+  sessions.secret = store.sessionSecret;
+  const cookie = sessions.issue(auth.username, sessions.sessionVersion(auth));
+  const history = await new History(pool, () => store.settings.historyRetentionDays).load();
+  const rt = { pool, store, history, sessions };
+  rt.channelOnboarding = await createChannelOnboardingModule(rt).load();
+  rt.reconciliation = createReconciliationModule(rt);
+  rt.channelHealth = createChannelHealth(rt);
+  const ownStationId = routes.stationId;
+  const request = async (op, id, data, status = 200) => {
+    const session = sessions.verify(cookie);
+    assert.ok(session?.u === auth.username && session.v === sessions.sessionVersion(auth));
+    const actions = ["list", "execute", "preview"].includes(op);
+    const route = actions ? (op === "list" ? "actions" : "actions/" + op)
+      : id + ({ config: "/config", submit: "/probe", job: "/probe", detail: "" })[op];
+    const method = { config: "PATCH", submit: "POST", execute: "POST", preview: "POST" }[op] ?? "GET";
+    const query = new URLSearchParams({ ownStationId, ...(method === "GET" && data) });
+    const req = new Request("https://localhost/api/channel-health/" + route + "?" + query, {
+      method, headers: { "content-type": "application/json" },
+      ...(method === "GET" ? {} : { body: JSON.stringify(actions ? { ownStationId, ...data } : data) }),
+    });
+    const response = actions ? await handleChannelHealthActions(req, rt, op, session.u)
+      : await handleChannelHealth(req, rt, op, { id: String(id) }, session.u);
+    const result = await response.json();
+    assert.equal(response.status, status, `${op} HTTP ${response.status} ${result.code ?? ""}`);
+    return result;
+  };
+  return { rt, request };
+}
+
+async function operatorDecision(routes, actionId, operation, deadline, since) {
+  console.log(`等待隔离值班人核验 ${operation}，原动作 ${actionId}，请在指定确认文件提交本次决定`);
+  return until("值班确认", async () => {
+    const raw = await readFile(routes.confirmationFile, "utf8").catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!raw) return;
+    const input = JSON.parse(raw);
+    if (input.actionId !== actionId || input.action !== operation || !(input.verifiedAtMs >= since && input.verifiedAtMs <= Date.now())) return;
+    assert.ok(input.confirmed === true && input.dutyOperator === routes.dutyOperator);
+    return input;
+  }, deadline - Date.now());
+}
+
+async function customerRequest(t, routes, expected) {
+  const response = await fetch(routes.baseUrl + "/v1/responses", {
+    redirect: "error", method: "POST", signal: AbortSignal.timeout(30000),
+    headers: { Authorization: "Bearer " + process.env.BALANCE_TEST_CUSTOMER_TOKEN, "Content-Type": "application/json" },
+    body: JSON.stringify(routes.customerRequest),
+  });
+  const id = response.headers.get("x-oneapi-request-id");
+  const data = await response.json().catch(() => null);
+  t.diagnostic(`客户请求 ${id} HTTP ${response.status}，响应 ${JSON.stringify({ type: data?.error?.type, status: data?.status, model: data?.model })}`);
+  assert.equal(response.status, expected);
+  assert.ok(id && (expected === 503 ? data?.error : data?.id && data.status === "completed"));
+  return id;
+}
+
+async function activeSocket(t, routes) {
+  const url = new URL("/v1/responses", routes.baseUrl);
+  url.protocol = "wss:";
+  url.searchParams.set("model", routes.model);
+  const socket = new WebSocket(url, {
+    headers: { Authorization: "Bearer " + process.env.BALANCE_TEST_CUSTOMER_TOKEN, "OpenAI-Beta": "responses_websockets=2026-02-06" },
+    handshakeTimeout: 15000,
+  });
+  t.after(() => socket.terminate());
+  const state = {};
+  socket.on("upgrade", (response) => { state.requestId = response.headers["x-oneapi-request-id"]; });
+  socket.on("close", (code) => { state.closedAt = Date.now(); state.closeCode = code; });
+  socket.on("error", () => { state.error = true; });
+  socket.on("message", (raw) => {
+    let event;
+    try { event = JSON.parse(raw.toString()); } catch { state.invalid = true; return; }
+    if (event.type === "response.created") state.created = event.response?.id;
+    if (event.type === "response.completed") state.completed = event.response?.id;
+    if (["error", "response.failed"].includes(event.type)) state.error = true;
+  });
+  await once(socket, "open", { signal: AbortSignal.timeout(16000) });
+  socket.send(JSON.stringify(routes.wsMessage));
+  await until("WebSocket 实际路由", () => {
+    assert.ok(!state.error && !state.invalid && !state.closedAt);
+    return state.created && state.completed === state.created;
+  }, 30000);
+  assert.ok(state.requestId);
+  return state;
+}
+
+async function verifyBilling(t, rt, routes, startMs, customerIds, rejectedId, attempts, events) {
+  const { stationId, channelId, group, model, customerTokenId, customerUserId } = routes;
+  const own = rt.store.get(stationId);
+  const repository = new ReconciliationRepository(rt.pool);
+  const rules = (await repository.listRules()).filter((rule) => rule.ownStationId === stationId && rule.enabled);
+  const owners = rules.filter((rule) => rule.channels.some((c) => c.channelId === channelId));
+  assert.equal(owners.length, 1);
+  const [rule] = owners, supplier = rt.store.get(rule.upstreamStationId);
+  const endMs = Math.ceil(Date.now() / 1000) * 1000;
+  await delay(3000);
+  const window = { startMs, endMs, timezone: rule.timezone };
+  const logs = await queryOwnLogWindow(own, window);
+  assert.equal(logs.total, logs.items.length);
+  const rows = logs.items.filter((log) => log.type === 2 && Number(log.channel ?? log.channel_id) === channelId);
+  assert.ok(!logs.items.some((row) => row.request_id === rejectedId));
+  const customers = rows.filter((row) => Number(row.token_id) === customerTokenId);
+  assert.ok(customerIds.every((id) => customers.some((row) => row.request_id === id)));
+  assert.ok(customers.every((row) => String(row.user_id) === String(customerUserId) && row.group === group && row.model_name === model));
+  const probes = rows.filter((row) => Number(row.token_id) === 0 && OWN_CHANNEL_TEST_TOKEN_NAMES.includes(row.token_name));
+  assert.ok(probes.length && probes.every((row) => String(row.user_id) === process.env.BALANCE_TEST_PROBE_USER_ID));
+  for (const attempt of attempts.filter((a) => a.success)) assert.ok(probes.some((row) =>
+    row.model_name === attempt.model && row.created_at * 1000 >= attempt.startedAtMs - 1000 && row.created_at * 1000 <= attempt.finishedAtMs));
+  assert.equal(rows.length, probes.length + customers.length);
+  const { adminSet } = await readOwnAdminDirectory(rt, own, { fresh: true });
+  const buckets = accumulateBuckets(rows, { adminSet, resoldKeys: own.resoldAdminKeys });
+  const sum = (rows, key) => rows.reduce((n, r) => n + Number(r[key]), 0);
+  const entry = { quotaUnits: sum(rows, "quota"), excludedUnits: sum([...buckets.values()], "adminQuota") + sum([...buckets.values()], "testQuota") };
+  const net = sum(customers, "quota");
+  assert.ok(net > 0 && entry.quotaUnits - entry.excludedUnits === net);
+  const opts = { ...window, channelIds: [channelId] };
+  const fromBuckets = new Map([[channelId, entry]]);
+  const byChannel = new Map([[channelId, entry.excludedUnits]]);
+  const statCount = () => events.filter((e) => e.path === "/api/log/stat").length;
+  const previous = statCount();
+  const bucketRevenue = await queryOwnChannelRevenue(own, { ...opts, fromBuckets });
+  assert.equal(statCount(), previous);
+  const statRevenue = await queryOwnChannelRevenue(own, { ...opts, exclusion: { byChannel } });
+  assert.equal(statCount(), previous + 1);
+  for (const bill of [bucketRevenue, statRevenue]) {
+    assert.equal(bill.state, "complete");
+    assert.equal(bill.channels[0].quotaUnits, net);
+    assert.deepEqual(bill.window, window);
   }
-  assert.ok(restored.intentVerified && restored.windowVerified && restored.dutyOperator);
-  const retest = stopped.retests.findLast((r) => r.model === routes.model);
-  assert.ok(retest.success && retest.startedAtMs > stopped.confirmedAtMs && retest.finishedAtMs < restored.confirmedAtMs);
-  assert.equal((await readOwnChannelById(admin, routes.channelId)).status, 1);
-  const { items, total } = await queryOwnLogWindow(admin, { startMs: stopped.confirmedAtMs, endMs: restored.confirmedAtMs });
-  assert.equal(total, items.length);
-  const logs = items.filter((row) => row.type === 2 && Number(row.channel ?? row.channel_id) === routes.channelId
-    && row.model_name === routes.model && Number(row.token_id) === 0 && OWN_CHANNEL_TEST_TOKEN_NAMES.includes(row.token_name));
-  assert.ok(logs.length && logs.every((row) => String(row.user_id) === process.env.BALANCE_TEST_PROBE_USER_ID));
-  for (const bucket of accumulateBuckets(logs).values()) assert.equal(bucket.quota - bucket.adminQuota - bucket.testQuota, 0);
-  assert.ok(routes.customerStatus === 503 && routes.customerRequestId && routes.websocketClosedAtMs >= stopped.confirmedAtMs
-    && routes.websocketClosedAtMs < restored.confirmedAtMs);
-  for (const log of logs) t.diagnostic(`渠道 #${routes.channelId}，${log.token_name}，token_id=0，扣费 ${Number(log.quota)}`);
+  const { rows: upstream, total } = await queryNewApiKeyLogPage(supplier, window);
+  assert.equal(total, upstream.length);
+  const costs = upstream.filter((r) => Number(r.token_id) === rule.tokenId && Number(r.type) === 2);
+  assert.ok(costs.length > 0 && costs.every((row) => row.quota >= 0 && row.created_at * 1000 >= startMs && row.created_at * 1000 < endMs));
+  for (const attempt of attempts.filter((a) => a.success)) {
+    assert.ok(costs.some((c) => c.quota > 0 && c.model_name === (routes.upstreamModels?.[attempt.model] ?? attempt.model)
+      && c.created_at * 1000 >= attempt.startedAtMs - 1000 && c.created_at * 1000 <= attempt.finishedAtMs));
+  }
+  const [segments] = await rt.pool.query(`SELECT s.rule_id, s.effective_from_ms, s.effective_to_ms FROM reconciliation_segment_keys k
+    JOIN reconciliation_rule_segments s ON k.segment_id = s.id WHERE k.upstream_station_id = ? AND k.token_id = ?
+    AND s.effective_from_ms < ? AND (s.effective_to_ms IS NULL OR s.effective_to_ms > ?)`, [supplier.id, rule.tokenId, endMs, startMs]);
+  for (const row of costs) {
+    const at = row.created_at * 1000;
+    const hits = segments.filter((s) => s.effective_from_ms <= at && (s.effective_to_ms == null || at < s.effective_to_ms));
+    assert.ok(hits.length === 1 && hits[0].rule_id === rule.id);
+  }
+  const accountId = supplier.verifiedIdentity.accountId;
+  const metadata = { ...await queryNewApiStatus(supplier), accountId, userId: accountId };
+  const verified = await createUpstreamKeyLogReader({ pool: rt.pool }).read(supplier, {
+    ...window, metadata, token: { id: rule.tokenId }, freshAfterMs: endMs,
+  });
+  assert.ok(verified.complete && verified.quotaUnits > 0 && verified.quotaUnits === sum(costs, "quota"));
+  for (const [kind, entries] of [["客户", customers], ["探测", probes], ["上游", costs]]) {
+    for (const row of entries) {
+      assert.ok(row.request_id && row.token_name && !/\*\*|…|\[REDACTED\]/i.test(row.request_id));
+      t.diagnostic(`${kind} ${row.request_id}，身份 #${row.user_id ?? accountId}，日志 ${redactDiagnostic(row.token_name, [own, supplier])}，token_id=${row.token_id}，扣费 ${row.quota}`);
+    }
+  }
+  t.diagnostic(`净收费 ${net}，排除探测 ${entry.excludedUnits}，单一有效归属段实扣 ${verified.quotaUnits}`);
+}
+
+test("F6/F9 从真实启用渠道触发耗尽停用、营业中断、专测和逐次人工确认恢复", async (t) => {
+  required(["BALANCE_TEST_MYSQL_DSN", "BALANCE_TEST_SNAPSHOT", "BALANCE_TEST_APPROVAL", "BALANCE_TEST_SUPPLIER",
+    "BALANCE_TEST_AGENT_URL", "BALANCE_TEST_AGENT_SECRET", "BALANCE_ADMIN_BASE_URL", "BALANCE_ADMIN_USER_ID",
+    "BALANCE_ADMIN_TOKEN", "BALANCE_TEST_CUSTOMER_TOKEN", "BALANCE_TEST_PROBE_TOKEN", "BALANCE_TEST_PROBE_USER_ID",
+    "BALANCE_TEST_ROUTES", "BALANCE_WRITE_DISABLED", "BALANCE_TEST_RELAY_PASSWORD", "BALANCE_TEST_SECRET_KEY"]);
+  const routes = await readInput("BALANCE_TEST_ROUTES");
+  if (process.env.BALANCE_TEST_ACCOUNTING) assert.ok(frozen?.imported, "冻结账务未通过，暂停实发");
+  const { stationId, channelId, restopId, timeoutId, model, group, baseUrl, dutyOperator } = routes;
+  const { raw, approval, sourceId, entries } = await grantInputs();
+  const ids = [channelId, restopId, timeoutId].filter((id) => id != null);
+  const grant = entries.get(channelId);
+  assert.ok(routes.isolated === true && routes.paidRequestsApproved === true && routes.confirmationFile
+    && routes.approvalRef === approval.reference && approval.dutyOperators.includes(dutyOperator)
+    && grant?.models.includes(model) && approval.stationId === stationId && grant.combinations.some((p) => p.model === model && p.group === group)
+    && routes.customerRequest?.model === model && routes.customerRequest.stream !== true
+    && routes.wsMessage?.type === "response.create" && (routes.wsMessage.response?.model ?? routes.wsMessage.model) === model
+    && Number.isSafeInteger(routes.customerTokenId) && routes.customerTokenId > 0 && routes.customerUserId);
+  assert.ok(ids.every((id, index) => (index === 0 || id > ids[index - 1]) && entries.get(id)?.pool === grant.pool
+    && entries.get(id).models && entries.get(id).combinations.length));
+  assert.ok(new URL(baseUrl).origin === baseUrl && baseUrl.startsWith("https://") && baseUrl === process.env.BALANCE_ADMIN_BASE_URL
+    && process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0" && balanceWriteEpoch());
+  let disarm;
+  t.after(() => disarm?.());
+  const pool = isolatedDatabase(t);
+  const { rt, request } = await consoleClient(pool, routes);
+  const own = rt.store.get(stationId), supplier = rt.store.get(grant.upstreamStationId);
+  const approvedSupplier = await readInput("BALANCE_TEST_SUPPLIER");
+  assert.ok(own?.isOwn && own.baseUrl === baseUrl && own.keyAgentUrl === process.env.BALANCE_TEST_AGENT_URL
+    && own.keyAgentSecret === process.env.BALANCE_TEST_AGENT_SECRET && rt.store.channelHealthProbeToken === process.env.BALANCE_TEST_PROBE_TOKEN
+    && String(rt.store.settings.channelHealthProbeUserId) === process.env.BALANCE_TEST_PROBE_USER_ID);
+  assert.ok(supplier?.type === "newapi" && balancePool(supplier) === grant.pool && supplier.baseUrl === approvedSupplier.baseUrl
+    && supplier.accessToken === approvedSupplier.accessToken && supplier.baseUrl.startsWith("https://")
+    && balancePool(approvedSupplier) === grant.pool);
+  assert.ok(!rt.store.settings.channelHealthEnabled && !rt.store.channels.some((c) => c.enabled !== false)
+    && rt.store.list({ includeUnmonitored: true }).every((s) => s.id === stationId || s.type === "fixed" || balancePool(s) === grant.pool),
+  "只允许隔离自营站和本轮获准的供应商账号，须关闭常规探测与对外通知");
+  const admin = { baseUrl, userId: process.env.BALANCE_ADMIN_USER_ID, accessToken: process.env.BALANCE_ADMIN_TOKEN };
+  const tokens = [admin.accessToken, own.accessToken, rt.store.channelHealthProbeToken, process.env.BALANCE_TEST_CUSTOMER_TOKEN];
+  assert.equal(new Set(tokens.map((token) => token.trim().replace(/^Bearer\s+/i, ""))).size, 4);
+  const status = await fetch(baseUrl + "/api/status", { redirect: "error" });
+  assert.equal((await status.json()).data.version, "v1.0.0-rc.51");
+  await verifyBalanceAdmin(admin);
+  const probe = { ...own, accessToken: rt.store.channelHealthProbeToken, userId: process.env.BALANCE_TEST_PROBE_USER_ID };
+  const probeAccount = await queryAccountIdentity(probe, { redirect: "manual" });
+  const ownAccount = await queryAccountIdentity(own, { redirect: "manual" });
+  assert.equal(new Set([ownAccount.accountId, probeAccount.accountId, admin.userId, String(routes.customerUserId)]).size, 4);
+  const denied = await fetch(baseUrl + "/api/channel/", { redirect: "error",
+    headers: { Authorization: "Bearer " + process.env.BALANCE_TEST_CUSTOMER_TOKEN, "New-Api-User": String(routes.customerUserId) } });
+  assert.ok([401, 403].includes(denied.status));
+  t.diagnostic(`隔离 ${new URL(baseUrl).hostname.replace(/^([^.]+).*(\.[^.]+)$/, "$1***$2")}，管理 #${admin.userId}，普通 #${ownAccount.accountId}，探测 #${probeAccount.accountId}，客户拒绝 HTTP ${denied.status} ${denied.headers.get("x-oneapi-request-id")}`);
+  const { store, actions } = rt.channelHealth;
+  await rt.channelOnboarding.sync();
+  const context = () => rt.channelHealth.context(stationId);
+  assert.ok(context()?.sourceId.equals(sourceId) && !context().catalogue.stale);
+  if (!frozen?.imported) await store.importGrants(raw, approval);
+  const state = async (id) => (await store.states(sourceId, id)).get(id);
+  const detail = async (id) => (await request("detail", id)).summary;
+  const config = async (id, enabled, version, status = 200) => request("config", id, {
+    expectedVersion: version, balanceEnabled: enabled, allowLastRoute: enabled,
+  }, status);
+  const preview = (id) => request("preview", id, { action: "restore", channelIds: [id] });
+  const record = async (id) => (await request("list", null, { actionId: id })).action;
+  const read = (id) => readOwnChannelById(admin, id);
+  const events = traceTransport(t, baseUrl, timeoutId);
+  const posts = (id) => events.filter((e) => e.method === "POST" && e.path === `/api/channel/${id}/status`);
+  const probes = () => events.filter((e) => e.path === `/api/channel/test/${channelId}`);
+  const refresh = async () => {
+    const result = await refreshStation(rt, supplier);
+    assert.ok(result.ok && !("evidence" in result || "sign" in result));
+    const [[row]] = await pool.query("SELECT doc FROM stations WHERE id = ?", [supplier.id]);
+    assert.ok(!("evidence" in row.doc.balance || "basis" in row.doc.balance || "sign" in row.doc.balance));
+  };
+  const cutoff = approval.windowEndMs;
+  const ensureWindow = () => assert.ok(balanceWriteEpoch() && approval.windowStartMs <= Date.now() && Date.now() < cutoff);
+  ensureWindow();
+  assert.ok((await readBalanceEvidence(supplier))?.sign > 0);
+  const active = await read(channelId);
+  assert.ok(active?.status === 1 && active.singleKey && active.responsesWebSocket && active.groups.includes(group) && active.models.includes(model));
+  assert.equal((await store.activeGrants(sourceId, grant.pool)).length, 0);
+  const enabled = new Set();
+  disarm = async () => {
+    await rt.history.flush({ throwOnError: true });
+    for (const id of enabled) {
+      const saved = await state(id);
+      if (saved.grant.enabled) await config(id, false, saved.balanceVersion);
+    }
+  };
+  for (const id of ids) {
+    const summary = await detail(id);
+    assert.match(summary.balanceVersion, /^\d+$/);
+    assert.ok(!summary.balanceEnabled && !summary.allowLastRoute);
+    const granted = await config(id, true, summary.balanceVersion);
+    enabled.add(id);
+    assert.ok(granted.balanceEnabled && granted.allowLastRoute && granted.balanceVersion === String(BigInt(summary.balanceVersion) + 1n));
+    assert.equal((await config(id, false, summary.balanceVersion, 409)).code, "BALANCE_VERSION_CONFLICT");
+    assert.equal((await detail(id)).balanceVersion, granted.balanceVersion);
+  }
+  await assert.rejects(store.assertDrained(stationId), { code: "CHANNEL_ACTION_BUSY" });
+  ensureWindow();
+  const startMs = Math.floor(Date.now() / 1000) * 1000;
+  const first = await customerRequest(t, routes, 200);
+  const socket = await activeSocket(t, routes);
+  console.log("已验证客户路由和活跃 WebSocket，等待签核账号的真实耗尽读数");
+  await until("真实账号耗尽", async () => (await readBalanceEvidence(supplier))?.sign <= 0, Math.min(300000, cutoff - Date.now()), 4000);
+  ensureWindow();
+  assert.ok(!socket.closedAt);
+  await refresh();
+  const drain = await until("停用动作落库", async () => {
+    const row = (await store.listActions(sourceId, { limit: 1 }))[0];
+    return row?.createdAtMs >= startMs && row.action === "drain" && row.status !== "pending" && row;
+  });
+  const stopped = drain.items.find((i) => i.channelId === channelId);
+  const [send] = posts(channelId);
+  assert.ok(stopped?.state === "confirmed" && stopped.ack === "changed" && stopped.fromStatus === 1 && stopped.observedStatus === 2);
+  assert.ok(send?.status === 200 && send.requestId && posts(channelId).length === 1);
+  assert.ok(stopped.plannedGaps.some((g) => g.model === model && g.group === group && g.level !== "verified"));
+  assert.equal((await read(channelId)).status, 2);
+  await until("被停渠道 WebSocket 断流", () => socket.closedAt, 10000);
+  assert.ok(socket.closedAt >= send.start && socket.closedAt <= stopped.confirmedAtMs + 10000 && !socket.invalid);
+  t.diagnostic(`渠道 #${channelId} 1→2 changed=true HTTP 200 ${send.requestId}，WebSocket ${socket.requestId} 断开 ${socket.closedAt} 代码 ${socket.closeCode}`);
+  const rejectedId = await customerRequest(t, routes, 503);
+  const blocked = await preview(channelId);
+  assert.ok(blocked.blockedCode && blocked.previewHash === null);
+  await request("submit", channelId, {}, 409);
+  assert.equal(probes().length, 0);
+  const publicDrain = await record(drain.id);
+  for (const item of publicDrain.items) {
+    for (const pair of [...item.plannedGaps, ...item.actualGaps]) {
+      assert.deepEqual(Object.keys(pair).sort(), ["group", "level", "model"]);
+      assert.ok(["verified", "none", "unknown"].includes(pair.level));
+    }
+    assert.ok(!item.resolution && !("evidence" in item || "bindingHash" in item));
+  }
+  if (timeoutId) {
+    const unresolved = drain.items.find((i) => i.channelId === timeoutId);
+    const [timeout] = posts(timeoutId);
+    assert.ok(drain.status === "partial" && unresolved.state === "unconfirmed" && unresolved.ack === "unknown");
+    assert.ok(timeout.errorAfterMs >= 8900 && posts(timeoutId).length === 1 && !timeout.status);
+    assert.equal((await state(timeoutId)).actionId, drain.id);
+    const saved = await state(timeoutId);
+    await config(timeoutId, false, saved.balanceVersion);
+    assert.equal((await state(timeoutId)).actionId, drain.id);
+    await assert.rejects(store.assertDrained(stationId), { code: "CHANNEL_ACTION_BUSY" });
+    await actions.reconcilePending(context());
+    assert.equal((await record(drain.id)).items.find((i) => i.channelId === timeoutId).state, "unconfirmed");
+    const decision = await operatorDecision(routes, drain.id, "resolve", cutoff, drain.updatedAtMs);
+    const observed = await read(timeoutId);
+    assert.ok(decision.channelId === timeoutId && decision.noInFlight === true && observed.status === decision.observedStatus);
+    const { disposition, observedStatus } = decision;
+    const resolution = { action: "resolve", actionId: drain.id, channelId: timeoutId, confirmed: true, dutyOperator, disposition, observedStatus };
+    await request("execute", null, { ...resolution, dutyOperator: randomUUID() }, 403);
+    const { action } = await request("execute", null, resolution);
+    const item = action.items.find((i) => i.channelId === timeoutId);
+    assert.equal(item.state, "resolved");
+    assert.deepEqual(Object.keys(item.resolution).sort(), ["disposition", "dutyOperator", "observedStatus", "resolvedAtMs", "sessionActor"]);
+    assert.ok(item.resolution.dutyOperator === dutyOperator && item.resolution.sessionActor === rt.store.auth.username
+      && item.resolution.observedStatus === observedStatus && item.resolution.disposition && item.resolution.resolvedAtMs >= timeout.start);
+    assert.deepEqual((await record(drain.id)).items.find((i) => i.channelId === timeoutId).resolution, item.resolution);
+    const after = await state(timeoutId);
+    assert.ok(!after.actionId && !after.grant.enabled && after.grant.invalidated && BigInt(after.balanceVersion) > BigInt(saved.balanceVersion));
+    assert.equal((await preview(timeoutId)).previewHash, null);
+    assert.equal(posts(timeoutId).length, 1);
+  }
+  if (restopId) {
+    const initial = drain.items.find((i) => i.channelId === restopId);
+    assert.equal(initial.state, "confirmed");
+    console.log(`等待值班人通过隔离原生管理台核验意图后启用并再次停用 #${restopId}`);
+    await until("原生重停痕迹", async () => {
+      const channel = await read(restopId);
+      return channel.status === 2 && !sameChannelStop(channel, initial);
+    }, Math.min(300000, cutoff - Date.now()), 3000);
+    assert.equal((await preview(restopId)).previewHash, null);
+    const after = await state(restopId);
+    assert.ok(!after.actionId && after.grant.invalidated && !after.grant.enabled && posts(restopId).length === 1);
+    await request("submit", restopId, { restoreActionId: drain.id }, 409);
+  }
+  await t.test("部分成功、超时人工结案和同态重停须提供两条独立的签核辅助渠道", () => {
+    assert.ok(restopId && timeoutId, "缺少 BALANCE_TEST_ROUTES 中的 restopId 或 timeoutId");
+  });
+  console.log("等待真实正余额和自营站探测限流恢复");
+  await until("真实账号恢复", async () => !ownProbeRestriction(baseUrl)
+    && (await readBalanceEvidence(supplier))?.sign > 0, Math.min(600000, cutoff - Date.now()), 5000);
+  ensureWindow();
+  await refresh();
+  const tested = await until("停用态专测", async () => {
+    const latest = (await store.getAction(sourceId, drain.id)).items.find((i) => i.channelId === channelId);
+    return latest.autoScheduled && latest.requiredModels.every((m) => latest.retests.findLast((a) => a.model === m)?.success) && latest;
+  }, 180000);
+  assert.equal((await read(channelId)).status, 2);
+  const attempts = tested.retests.filter((a) => a.attemptNo > 0);
+  assert.equal(probes().length, attempts.length);
+  for (const name of tested.requiredModels) {
+    const selected = attempts.filter((a) => a.model === name);
+    assert.ok(selected.length >= 1 && selected.length <= 2 && new Set(selected.map((a) => a.slotMs)).size === 1);
+    for (const attempt of selected) {
+      assert.ok(attempt.startedAtMs > stopped.confirmedAtMs && attempt.finishedAtMs >= attempt.startedAtMs
+        && attempt.sourceId === sourceId.toString("hex") && attempt.channelId === channelId && attempt.version === stopped.version);
+      const actual = await store.jobAttempts(sourceId, channelId, attempt.triggerKind, attempt.slotMs);
+      assert.ok(actual.some((r) => r.model === name && r.attemptNo === attempt.attemptNo && r.observedAtMs === attempt.finishedAtMs));
+    }
+  }
+  const publicTests = (await record(drain.id)).items.find((i) => i.channelId === channelId).retests;
+  assert.equal(publicTests.length, attempts.length);
+  for (const r of publicTests) {
+    assert.deepEqual(Object.keys(r).sort(), ["errorCode", "finishedAtMs", "model", "startedAtMs", "success"]);
+    assert.equal(typeof r.success, "boolean");
+  }
+  const restore = await actions.restoreProbe(context(), channelId, drain.id);
+  await assert.rejects(actions.reserveProbes(context(), restore, stopped.requiredModels, Date.now(), true), { code: "CHANNEL_ACTION_BUSY" });
+  await assert.rejects(actions.reserveProbes(context(), restore, [attempts[0].model], attempts[0].slotMs + 29999, false),
+    { code: "PROBE_COOLDOWN", status: 429 });
+  const switchPath = process.env.BALANCE_WRITE_DISABLED;
+  try {
+    delete process.env.BALANCE_WRITE_DISABLED;
+    store.lease.destroy();
+    rt.channelHealth = createChannelHealth(rt);
+    await rt.channelHealth.actions.reconcilePending(context());
+    assert.ok(!(await preview(channelId)).previewHash);
+    const disabled = await rt.channelHealth.actions.restoreProbe(context(), channelId, drain.id);
+    await assert.rejects(rt.channelHealth.actions.reserveProbes(context(), disabled, tested.requiredModels, Date.now(), false),
+      { code: "BALANCE_WRITE_DISABLED", status: 503 });
+    assert.equal(probes().length, attempts.length);
+  } finally {
+    process.env.BALANCE_WRITE_DISABLED = switchPath;
+  }
+  await refresh();
+  if (routes.verifyProbeExhaustion) {
+    const started = Date.now();
+    const exhausted = await preview(channelId);
+    assert.ok(exhausted.previewHash);
+    console.log("专测后额度耗尽分支，等待值班人核实停用意图和窗口");
+    const verified = await operatorDecision(routes, drain.id, "restore", Math.min(cutoff, exhausted.expiresAtMs), started);
+    assert.ok(verified.channelId === channelId && verified.intentVerified === true && verified.windowVerified === true);
+    assert.ok((await readBalanceEvidence(supplier))?.sign <= 0);
+    const refused = await request("execute", null, { previewHash: exhausted.previewHash, confirmed: true, dutyOperator,
+      intentVerified: verified.intentVerified, windowVerified: verified.windowVerified }, 409);
+    assert.equal(refused.code, "BALANCE_UNVERIFIED");
+    assert.equal(posts(channelId).length, 1);
+    assert.equal((await read(channelId)).status, 2);
+    console.log("已核对专测后余额耗尽阻断，等待重新取得正余额");
+    await until("专测后恢复正余额", async () => (await readBalanceEvidence(supplier))?.sign > 0, Math.min(180000, cutoff - Date.now()), 4000);
+  }
+  await t.test("须实际验证专测后耗尽", () => assert.equal(routes.verifyProbeExhaustion, true));
+  const previewStarted = Date.now();
+  const proposal = await preview(channelId);
+  assert.ok(proposal.items[0].sourceActionId === drain.id && !proposal.blockedCode && proposal.previewHash);
+  assert.ok(proposal.expiresAtMs <= Date.now() + 120000
+    && tested.requiredModels.every((m) => proposal.expiresAtMs <= attempts.findLast((a) => a.model === m).finishedAtMs + 600000));
+  const legacy = { previewHash: proposal.previewHash, confirmed: true };
+  await request("execute", null, legacy, 400);
+  await request("execute", null, { ...legacy, dutyOperator, intentVerified: true, windowVerified: false }, 400);
+  await request("execute", null, { ...legacy, dutyOperator: randomUUID(), intentVerified: true, windowVerified: true }, 403);
+  assert.equal(posts(channelId).length, 1);
+  const confirmation = await operatorDecision(routes, drain.id, "restore", Math.min(cutoff, proposal.expiresAtMs), previewStarted);
+  assert.ok(confirmation.channelId === channelId && confirmation.intentVerified === true && confirmation.windowVerified === true);
+  ensureWindow();
+  const body = { ...legacy, dutyOperator, intentVerified: confirmation.intentVerified, windowVerified: confirmation.windowVerified };
+  const { action } = await request("execute", null, body);
+  assert.equal(action.sourceActionId, drain.id);
+  const [restored] = action.items;
+  assert.ok(restored.state === "confirmed" && restored.ack === "changed" && restored.fromStatus === 2 && restored.observedStatus === 1);
+  assert.equal((await read(channelId)).status, 1);
+  const replay = await request("execute", null, body);
+  assert.deepEqual(replay.action, action);
+  assert.equal(replay.catalogueRefreshed, false);
+  assert.ok(posts(channelId).length === 2 && posts(channelId)[1].requestId && posts(channelId)[1].status === 200);
+  assert.equal(probes().length, attempts.length);
+  const saved = await state(channelId);
+  assert.equal(saved.actionId, null);
+  await request("submit", channelId, { restoreActionId: drain.id }, 409);
+  assert.equal((await preview(channelId)).previewHash, null);
+  await config(channelId, false, saved.balanceVersion);
+  await store.assertDrained(stationId);
+  const rollback = new Error("回滚清站检查");
+  await assert.rejects(store.transaction(async (conn) => {
+    await store.purgeActions(stationId, conn);
+    const [rows] = await conn.query("SELECT id FROM channel_health_actions WHERE id IN (?)", [[drain.id, action.id]]);
+    assert.equal(rows.length, 2);
+    throw rollback;
+  }), (error) => error === rollback);
+  t.diagnostic(`渠道 #${channelId} 2→1 changed=true HTTP 200 ${posts(channelId)[1].requestId}，操作回放无重复 POST，专测 ${probes().map((e) => e.requestId).join(",")}`);
+  ensureWindow();
+  const last = await customerRequest(t, routes, 200);
+  await verifyBilling(t, rt, routes, startMs, [first, socket.requestId, last], rejectedId, attempts, events);
+  const originalModels = saved.testModels;
+  const different = originalModels ? null : [model];
+  try {
+    await request("config", channelId, { testModels: different });
+  } finally {
+    await request("config", channelId, { testModels: originalModels });
+  }
+  const reverted = await state(channelId);
+  assert.ok(reverted.grant.invalidated && !reverted.grant.enabled && BigInt(reverted.balanceVersion) > BigInt(saved.balanceVersion));
+  assert.equal((await config(channelId, true, reverted.balanceVersion, 403)).code, "BALANCE_APPROVAL_REQUIRED");
+  if (frozen?.imported) await compareAccounting(t, pool, "停用、专测和人工恢复后");
 });

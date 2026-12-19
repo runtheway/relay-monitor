@@ -361,6 +361,15 @@ function requireBinding(valid, changedId) {
 const forwarding = (channel) => JSON.stringify([channel.id, channel.type, channel.baseUrl, channel.status,
   channel.configHash, channel.rawGroup, channel.rawModels, channel.testModel, channel.autoBan, channel.statusTime, channel.statusReason]);
 
+export function balanceFingerprint(raw, key) {
+  return typeof raw === "string" && /^(?:sk-)?[a-zA-Z0-9_-]{16,}$/.test(raw)
+    && !raw.startsWith("sk-sk-") ? fingerprintKey(raw, key) : null;
+}
+
+export function balanceSlot(channel, agent, refs) {
+  return channel.singleKey === true && !agent.keyless && refs.length === 1 && agent.keys[0].i === 0 && refs[0];
+}
+
 export async function readBalanceDirectory(rt, ctx, pool, liveChannel) {
   const config = keyAgentConfigOf(ctx.station);
   requireBinding(config && process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0" && accountIdentityNamespaceKey(await queryAccountIdentity(ctx.station, { redirect: "manual" })) === ctx.namespace);
@@ -376,8 +385,7 @@ export async function readBalanceDirectory(rt, ctx, pool, liveChannel) {
   }
   requireBinding(accounts.has(pool));
   const tokens = new Map();
-  const fingerprintOf = (raw) => typeof raw === "string" && /^(?:sk-)?[a-zA-Z0-9_-]{16,}$/.test(raw)
-    && !raw.startsWith("sk-sk-") ? fingerprintKey(raw, config.fingerprintKey) : null;
+  const fingerprintOf = (raw) => balanceFingerprint(raw, config.fingerprintKey);
   for (const [key, station] of accounts) {
     for (const token of await readBalanceKeys(station, fingerprintOf)) {
       requireBinding(!tokens.has(token.fingerprint));
@@ -424,7 +432,7 @@ export async function readBalanceDirectory(rt, ctx, pool, liveChannel) {
     seen.add(c.id);
     const address = onboardingBaseUrl(c.baseUrl);
     const refs = agent.keys?.map((slot) => tokens.get(slot.f)) ?? [];
-    const valid = c.singleKey && !agent.keyless && refs.length === 1 && agent.keys[0].i === 0 && refs[0];
+    const valid = balanceSlot(c, agent, refs);
     const associated = active.filter((r) => r.channels.some((item) => Number(item.channelId) === c.id));
     const unknownAlias = !valid && !agent.keyless && !matchCostStations(candidates, address).length;
     const possiblyMember = unknownAlias || refs.some((ref) => ref?.pool === pool) || associated.some((r) => balancePool(rt.store.get(r.upstreamStationId)) === pool)
