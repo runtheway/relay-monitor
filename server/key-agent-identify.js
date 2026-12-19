@@ -3,7 +3,12 @@ import { createHash } from "node:crypto";
 import { fingerprintKey } from "../lib/key-fingerprint.js";
 import { fetchKeyAgentSnapshot } from "../lib/key-agent-client.js";
 import { identifyChannel, identifyKeySlot, classifyUpstreamKey } from "../lib/key-agent-match.js";
-import { queryNewApiReconciliationMetadata, queryReconciliationMetadata, queryRevealedTokenKeys } from "../lib/providers.js";
+import { storedIdentity, onboardingBaseUrl } from "../lib/channel-onboarding.js";
+import { endpointKey } from "../lib/endpoint.js";
+import { canonicalBillingKey } from "../lib/reconciliation-scope-policy.js";
+import { planChannelKeyBindings } from "../lib/channel-key-binding.js";
+import { ReconciliationRepository } from "./reconciliation-repository.js";
+import { queryOwnChannels, readOwnChannelById, readBalanceKeys, accountIdentityNamespaceKey, queryAccountIdentity, queryNewApiReconciliationMetadata, queryReconciliationMetadata, queryRevealedTokenKeys } from "../lib/providers.js";
 import { keyAgentConfigOf } from "./key-agent.js";
 import { stationBusinessVersion } from "../db/store.js";
 import { matchCostStations } from "./own-helpers.js";
@@ -336,4 +341,123 @@ function trackKeyAgentReachability(rt, stationId, result) {
 // 查这个站点现在的例外三状态：consecutiveFailures 到 3 就该升成需处理 KEY_READER_UNREACHABLE（调用方按 k-plan §6 的表判）
 export function keyAgentReachability(rt, stationId) {
   return rt._keyAgentReachability?.get(stationId) || { consecutiveFailures: 0, unreachableSinceMs: null, lastSuccessAtMs: null, lastCode: null };
+}
+
+export function balancePool(station) {
+  const identity = storedIdentity(station);
+  return !station?.isOwn && identity ? accountIdentityNamespaceKey(identity) : null;
+}
+
+export function validBalanceSnapshot(snapshot, start, end, now) {
+  return snapshot.ok && snapshot.status === 200 && !snapshot.stale && Number.isSafeInteger(snapshot.readAt)
+    && start <= end && snapshot.readAt >= start - 2000 && snapshot.readAt <= end + 2000
+    && now - snapshot.readAt >= -2000 && now - snapshot.readAt <= 30000;
+}
+
+function requireBinding(valid, changedId) {
+  if (!valid) throw Object.assign(new Error("渠道归属未核实"), { code: "SOURCE_BINDING_UNCONFIRMED", changedId });
+}
+
+const forwarding = (channel) => JSON.stringify([channel.id, channel.type, channel.baseUrl, channel.status,
+  channel.configHash, channel.rawGroup, channel.rawModels, channel.testModel, channel.autoBan, channel.statusTime, channel.statusReason]);
+
+export async function readBalanceDirectory(rt, ctx, pool, liveChannel) {
+  const config = keyAgentConfigOf(ctx.station);
+  requireBinding(config && process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0" && accountIdentityNamespaceKey(await queryAccountIdentity(ctx.station, { redirect: "manual" })) === ctx.namespace);
+  const catalogue = await queryOwnChannels(ctx.station, { fresh: true });
+  requireBinding(catalogue.totalValidated);
+  const candidates = rt.store.list({ includeUnmonitored: true }).filter((s) =>
+    !s.archivedAt && !s.isOwn && ["newapi", "sub2api", "sub2api-password"].includes(s.type));
+  const versions = candidates.map((s) => [s.id, stationBusinessVersion(s), JSON.stringify(s.costAliases)]);
+  const accounts = new Map();
+  for (const station of candidates) {
+    const key = balancePool(station);
+    if (key && !accounts.has(key)) accounts.set(key, station);
+  }
+  requireBinding(accounts.has(pool));
+  const tokens = new Map();
+  const fingerprintOf = (raw) => typeof raw === "string" && /^(?:sk-)?[a-zA-Z0-9_-]{16,}$/.test(raw)
+    && !raw.startsWith("sk-sk-") ? fingerprintKey(raw, config.fingerprintKey) : null;
+  for (const [key, station] of accounts) {
+    for (const token of await readBalanceKeys(station, fingerprintOf)) {
+      requireBinding(!tokens.has(token.fingerprint));
+      tokens.set(token.fingerprint, { pool: key, tokenId: token.id });
+    }
+  }
+
+  async function details() {
+    const channels = new Map();
+    for (let i = 0; i < catalogue.length; i += 4) {
+      const batch = catalogue.slice(i, i + 4);
+      const found = await Promise.all(batch.map(({ id }) => readOwnChannelById(ctx.station, id)));
+      for (const [index, channel] of found.entries()) {
+        requireBinding(channel && forwarding(batch[index]) === forwarding(channel));
+        channels.set(channel.id, liveChannel(ctx, channel));
+      }
+    }
+    return channels;
+  }
+  const before = await details();
+  const start = Date.now();
+  const snapshot = await fetchKeyAgentSnapshot({ url: config.url, token: config.token, fresh: true,
+    fetchImpl: async (url, options) => {
+      const response = await fetch(url, { ...options, redirect: "error", cache: "no-store" });
+      const serverTime = Date.parse(response.headers.get("date"));
+      requireBinding(Math.abs(Date.now() - serverTime) <= 2000);
+      return response;
+    } });
+  const end = Date.now();
+  requireBinding(validBalanceSnapshot(snapshot, start, end, end) && snapshot.channels.length === before.size);
+  const channels = await details();
+  const [rules, optoutRows] = await Promise.all([rt.reconciliation.listRules(),
+    new ReconciliationRepository(rt.pool).listChannelOptouts(ctx.station.id)]);
+  const active = rules.filter((r) => r.ownStationId === ctx.station.id && r.enabled && !r.archivedAt
+    && r.ownSource?.namespaceKey === ctx.namespace);
+  const optouts = new Set(optoutRows.map((row) => Number(row.channelId)));
+  const seen = new Set(), domains = new Map(), members = [], identified = { ok: true, channels: [] };
+  const addressesOf = (s) => [s.baseUrl, ...(s.costAliases ?? [])].map(onboardingBaseUrl).filter(Boolean);
+  const poolAddresses = new Set(candidates.filter((s) => balancePool(s) === pool).flatMap(addressesOf));
+  for (const agent of snapshot.channels) {
+    const c = channels.get(agent.id);
+    requireBinding(c && !seen.has(c.id) && agent.type === c.type && agent.status === c.status && agent.baseUrl === c.baseUrl
+      && before.get(c.id).singleKey === c.singleKey);
+    seen.add(c.id);
+    const address = onboardingBaseUrl(c.baseUrl);
+    const refs = agent.keys?.map((slot) => tokens.get(slot.f)) ?? [];
+    const valid = c.singleKey && !agent.keyless && refs.length === 1 && agent.keys[0].i === 0 && refs[0];
+    const associated = active.filter((r) => r.channels.some((item) => Number(item.channelId) === c.id));
+    const unknownAlias = !valid && !agent.keyless && !matchCostStations(candidates, address).length;
+    const possiblyMember = unknownAlias || refs.some((ref) => ref?.pool === pool) || associated.some((r) => balancePool(rt.store.get(r.upstreamStationId)) === pool)
+      || !valid && (!address || poolAddresses.has(address) || matchCostStations(candidates, address).some((s) => balancePool(s) === pool));
+    if (!valid || !address || associated.length !== 1) {
+      requireBinding(!possiblyMember, c.id);
+      continue;
+    }
+    const rule = associated[0], ref = refs[0], station = rt.store.get(rule.upstreamStationId);
+    const fingerprint = agent.keys[0].f, proof = rule.keyVerification;
+    const confirmed = balancePool(station) === ref.pool && !station.archivedAt && addressesOf(station).includes(address)
+      && Number(rule.tokenId) === ref.tokenId && rule.canonicalKey === canonicalBillingKey(station, storedIdentity(station), ref.tokenId)
+      && rt.channelOnboarding.getRuleSource(rule, channels).status === "confirmed" && !optouts.has(c.id)
+      && proof?.source === "own_channel_keys" && proof.stationId === ctx.station.id && proof.upstreamStationId === station.id
+      && Number(proof.tokenId) === ref.tokenId && proof.keys?.some((k) => Number(k.channelId) === c.id && k.fingerprint === fingerprint);
+    if (!confirmed) {
+      requireBinding(!possiblyMember, c.id);
+      continue;
+    }
+    if (ref.pool === pool) members.push(c.id);
+    identified.channels.push({ channelId: c.id, slots: [{ state: "identified", matches: [{ stationId: station.id, tokenId: ref.tokenId }] }] });
+    const bindingHash = createHash("sha256").update(JSON.stringify([ctx.namespace, ref.pool, rule.id, rule.scopeVersion,
+      stationBusinessVersion(station), addressesOf(station).sort(), proof.version,
+      rule.channels.map((v) => Number(v.channelId)).sort((a, b) => a - b), station.id, c.id, 0, ref.tokenId, fingerprint])).digest("hex");
+    domains.set(c.id, { accountId: ref.pool, keyId: rule.canonicalKey, addresses: addressesOf(station).map(endpointKey),
+      fingerprints: [fingerprint], bindingHash });
+  }
+  requireBinding(members.length);
+  const plan = planChannelKeyBindings(active, identified, members, optouts);
+  requireBinding(!plan.changed, members[0]);
+  const current = () => validBalanceSnapshot(snapshot, start, end, Date.now())
+    && versions.every(([id, version, aliases]) => stationBusinessVersion(rt.store.get(id)) === version
+      && JSON.stringify(rt.store.get(id).costAliases) === aliases);
+  requireBinding(current());
+  return { channels, domains, members: members.sort((a, b) => a - b), current };
 }

@@ -1,6 +1,7 @@
 // 后台余额刷新循环：查询→写余额→记历史→告警评估→失败快速重试 + 定时轮询节拍。
 // 平移自 v1 server.js（refreshOne/doRefreshOne/scheduleErrorRetry/refreshAll/restartPolling），
 // 全局 store/history → rt.store/rt.history，模块级状态改挂 rt 字段（多实例/HMR 安全）。
+import { beginBalanceObservation } from "./channel-health-actions.js";
 import { refreshPricingMonitor } from "./group-pricing.js";
 import { selectOwnStation } from "./stations.js";
 import { queryStation } from "../lib/providers.js";
@@ -61,10 +62,13 @@ async function doRefreshOne(rt, station, authVersion, options) {
     const current = rt.store.get(station.id);
     return current && !current.archivedAt && current.monitorEnabled !== false && (current.authVersion || 1) === authVersion ? current : null;
   };
+  const observation = beginBalanceObservation(rt, station, Date.now());
+  let amount;
   const tokensBefore = station.s2Tokens;
   const { result } = await queryStation(station, {
     shareOwnSelf: options.background && station.isOwn ? "write" : undefined,
     isCurrent: () => !!currentStation(),
+    onBalance: (value) => { amount = value; },
   });
   const current = currentStation();
   if (!current) return result;
@@ -90,7 +94,10 @@ async function doRefreshOne(rt, station, authVersion, options) {
     rt.upstreamSpend?.noteBalanceOk(latest);
   }
   await rt.store.save(latest.id); // balance / s2Tokens / alertState 一并落盘
-  if (currentStation()) scheduleErrorRetry(rt, latest);
+  if (currentStation()) {
+    scheduleErrorRetry(rt, latest);
+    if (result.ok && observation && amount && rt.channelHealth) rt.channelHealth.balanceSaved(observation, amount).catch(() => console.error("渠道余额治理未完成"));
+  }
   return result;
 }
 

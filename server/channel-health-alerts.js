@@ -79,3 +79,14 @@ export async function reconcileChannelHealthAlerts(rt, repository, notify, sourc
     }
   }));
 }
+
+export async function notifyBalance(rt, notify, items, planId) {
+  const rules = rt.store.rules || DEFAULT_RULES;
+  if (rules.onExhaust === false) return;
+  const targets = channelsForEvent(rt.store.channels, rules, "exhaust");
+  if (!targets.length) return;
+  const gaps = (pairs) => pairs.map(({ group, model, level }) => `${alertName(group)} / ${alertName(model)}（${level === "verified" ? "有备用" : level === "none" ? "无备用" : "待核实"}）`).join("、") || "待核实";
+  const lines = items.map((item) => `渠道 #${item.channelId} 计划 ${gaps(item.plannedGaps)}，实际 ${gaps(item.actualGaps)}，${item.state === "confirmed" ? "已停用" : item.state === "unconfirmed" ? "状态待核实" : "未停用"}`);
+  await notify(targets, `【${BRAND.name}告警】上游额度耗尽`,
+    [`计划 ${planId}`, ...lines, "停用最后一路会返回 503，并断开被停渠道的活跃 WebSocket"].join("\n"));
+}

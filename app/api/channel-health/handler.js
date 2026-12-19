@@ -3,7 +3,8 @@ import {
   CHANNEL_HEALTH_ACTION_ID, CHANNEL_HEALTH_DAY_MS, CHANNEL_HEALTH_MAX_MODELS, CHANNEL_HEALTH_MODEL_MAX, CHANNEL_HEALTH_STATE_GROUPS, CHANNEL_HEALTH_STATES,
   HEARTBEAT_STEP_MS,
 } from "../../../lib/channel-health.js";
-import { CHANNEL_HEALTH_RECORD_LIMIT } from "../../../server/channel-health-store.js";
+import { balanceProbes, balanceWriteEpoch } from "../../../server/channel-health-actions.js";
+import { approved, CHANNEL_HEALTH_RECORD_LIMIT } from "../../../server/channel-health-store.js";
 import { actionFailure } from "./actions/handler.js";
 import {
   aggregateChannelHealth, channelHealthAvailability, channelHealthHeartbeat, channelHealthMonitoring, channelHealthSlots,
@@ -21,7 +22,7 @@ const modelName = (value) => typeof value === "string" && value.length > 0 && va
 const invalid = () => Response.json({ error: "渠道健康请求无效", code: "INVALID_REQUEST" }, { status: 400 });
 const notFound = () => Response.json({ error: "找不到该站点、渠道或任务", code: "NOT_FOUND" }, { status: 404 });
 
-export async function handleChannelHealth(request, rt, operation, params) {
+export async function handleChannelHealth(request, rt, operation, params, actor) {
   const service = rt.channelHealth;
   if (!service) return Response.json({ error: "系统还没准备好，请稍后刷新", code: "NOT_READY" }, { status: 503 });
   const query = new URL(request.url).searchParams;
@@ -31,6 +32,23 @@ export async function handleChannelHealth(request, rt, operation, params) {
   if (conflict) return Response.json(conflict, { status: 409 });
   if (station?.id !== ownStationId) return notFound();
   const ctx = service.context(ownStationId);
+  const configBody = operation === "config" && await request.json().catch(() => null);
+  if (configBody && typeof configBody === "object" && ["balanceEnabled", "allowLastRoute", "expectedVersion"].some((k) => k in configBody)) {
+    const id = idOf(params.id);
+    const { balanceEnabled, allowLastRoute, expectedVersion } = configBody;
+    if (!id || typeof balanceEnabled !== "boolean" || typeof allowLastRoute !== "boolean" || allowLastRoute && !balanceEnabled
+        || typeof expectedVersion !== "string" || !/^(0|[1-9]\d{0,19})$/.test(expectedVersion)
+        || BigInt(expectedVersion) > 18446744073709551615n || Object.keys(configBody).length !== 3) return invalid();
+    if (!actor || actor !== rt.store.auth.username) return actionFailure({ code: "BALANCE_DUTY_DENIED", status: 403 });
+    try {
+      const source = ctx ?? (!balanceEnabled && { station, sourceId: await service.store.originalSource(ownStationId, id) });
+      if (!source) return actionFailure({ code: "CATALOGUE_UNVERIFIED" });
+      if (balanceEnabled && !source.channels.has(id)) return notFound();
+      return Response.json({ channelId: id, ...await service.actions.configure(source, id, configBody, actor) });
+    } catch (error) {
+      return actionFailure(error);
+    }
+  }
   if (!ctx) return Response.json({ error: "自营站点的渠道目录待同步", code: "CATALOGUE_UNVERIFIED" }, { status: 409 });
 
   if (operation === "candidates") {
@@ -145,6 +163,7 @@ export async function handleChannelHealth(request, rt, operation, params) {
     const body = request.body ? await request.json().catch(() => null) : {};
     if (!body || typeof body !== "object" || Array.isArray(body)) return invalid();
     const { model, restoreActionId } = body;
+    if (Object.keys(body).some((k) => !["model", "restoreActionId"].includes(k))) return invalid();
     if (model !== undefined && !modelName(model) || restoreActionId !== undefined
       && (model !== undefined || typeof restoreActionId !== "string" || !CHANNEL_HEALTH_ACTION_ID.test(restoreActionId))) return invalid();
     if (!channel && !restoreActionId) return notFound();
@@ -167,15 +186,18 @@ export async function handleChannelHealth(request, rt, operation, params) {
   if (!channel) return notFound();
 
   if (operation === "config") {
-    const body = await request.json().catch(() => null);
+    const body = configBody;
     if (!body || typeof body !== "object" || Array.isArray(body)) return invalid();
     const { autoEnabled, testModels, monitored } = body;
+    if (Object.keys(body).some((k) => !["autoEnabled", "testModels", "monitored"].includes(k))) return invalid();
     if (autoEnabled === undefined && testModels === undefined && monitored === undefined
         || autoEnabled !== undefined && typeof autoEnabled !== "boolean" || monitored !== undefined && typeof monitored !== "boolean"
         || testModels != null && (!Array.isArray(testModels) || testModels.some((model) => !modelName(model) || !channel.models?.includes(model)))) return invalid();
     const unique = testModels == null ? testModels : [...new Set(testModels)];
     if (unique?.length > CHANNEL_HEALTH_MAX_MODELS) return invalid();
-    const { wasMonitored, ...config } = await service.store.updateConfig(ctx.sourceId, channelId, { autoEnabled, testModels: unique?.length === 0 ? null : unique, monitored });
+    const updated = await service.store.updateConfig(ctx.sourceId, channelId, { autoEnabled, testModels: unique?.length === 0 ? null : unique, monitored }).catch(actionFailure);
+    if (updated instanceof Response) return updated;
+    const { wasMonitored, ...config } = updated;
     if (monitored !== undefined) service.wake(ctx.sourceId, monitored === false && wasMonitored ? [channelId] : []);
     return Response.json({ channelId, autoEnabled: config.autoEnabled, customTestModels: config.testModels ?? [], monitored: config.monitored });
   }
@@ -198,10 +220,20 @@ export async function handleChannelHealth(request, rt, operation, params) {
   ]);
   const saved = states.get(channelId), monitoring = channelHealthMonitoring(channel, saved);
   const slots = channelHealthSlots(rows.filter((row) => model == null ? monitoring.effectiveModels.includes(row.model) : row.model === model));
+  const grant = saved?.grant;
+  const row = saved?.actionId ? await service.store.getAction(ctx.sourceId, saved.actionId) : null;
+  const item = row?.items.find((i) => i.channelId === channelId);
+  const blockedCode = !grant?.models || !approved(grant) ? "BALANCE_APPROVAL_REQUIRED"
+    : ["sending", "unconfirmed"].includes(item?.state) ? "CHANNEL_ACTION_BUSY"
+    : !grant.enabled ? null : !balanceWriteEpoch() ? "BALANCE_WRITE_DISABLED"
+    : channel.status === 1 ? null : !ownership.has(channelId) ? "RESTORE_NOT_OWNED"
+    : balanceProbes(item, saved, asOf).length !== item.requiredModels.length ? "RESTORE_RETEST_REQUIRED" : null;
   const page = records.slice(0, CHANNEL_HEALTH_RECORD_LIMIT), last = page.at(-1);
   return Response.json({
     asOf, range, startMs,
     summary: { ...channelSummary(channel, saved, attribution.get(channelId), monitoring),
+      balanceEnabled: grant?.enabled === true, allowLastRoute: grant?.allowLastRoute === true,
+      balanceVersion: saved?.balanceVersion ?? "0", blockedCode, canRestore: ownership.has(channelId) && !blockedCode,
       consoleDrained: ownership.has(channelId), restoreActionId: ownership.get(channelId) ?? null },
     supportedModels: (channel.models || []).filter(modelName).slice(0, SUPPORTED_MODELS_LIMIT), maxModels: CHANNEL_HEALTH_MAX_MODELS,
     modelSummaries: monitoring.modelStates.map(({ lastSuccessAt, ...state }) => ({
