@@ -254,7 +254,7 @@ test("MySQL 8 migration and onboarding transactions", { timeout: 60000 }, async 
 
   await t.test("渠道健康旧表补列、只回填有自定义模型的行，重启保留取消选择", async () => {
     const source = channelHealthSourceId("legacy", "verified");
-    await pool.query("ALTER TABLE channel_health_state DROP COLUMN monitored");
+    await pool.query("ALTER TABLE channel_health_state DROP COLUMN monitored, DROP COLUMN balance_grant, DROP COLUMN balance_version, DROP COLUMN balance_action_id");
     await pool.query("DELETE FROM meta WHERE k = 'channel_health_monitored_v1'");
     await pool.query("INSERT INTO channel_health_state (source_id, channel_id, auto_enabled, test_models, state_json) VALUES ?",
       [[[source, 1, 0, '["mini"]', '{"models":{"mini":{"latencyMs":217}}}'], [source, 2, 1, null, null]]]);
@@ -264,9 +264,15 @@ test("MySQL 8 migration and onboarding transactions", { timeout: 60000 }, async 
     assert.deepEqual(seeded.get(1), { monitored: true, autoEnabled: false, testModels: ["mini"],
       state: { models: { mini: { latencyMs: 217 } } } });
     assert.equal(seeded.get(2).monitored, false);
+    await pool.query(`UPDATE channel_health_state SET balance_grant = JSON_OBJECT('enabled', false),
+      balance_version = 9007199254740993 WHERE source_id = ? AND channel_id = 2`, [source]);
+    await store.updateConfig(source, 2, { autoEnabled: false });
     await store.setMonitored(source, []);
     await ensureSchema(pool);
     assert.deepEqual((await store.states(source)).get(1), { ...seeded.get(1), monitored: false });
+    const [governance] = await pool.query("SELECT balance_grant, CAST(balance_version AS CHAR) AS version, balance_action_id FROM channel_health_state WHERE source_id = ? ORDER BY channel_id", [source]);
+    assert.deepEqual(governance, [{ balance_grant: null, version: "0", balance_action_id: null },
+      { balance_grant: { enabled: false }, version: "9007199254740993", balance_action_id: null }]);
     const [[marker]] = await pool.query("SELECT v FROM meta WHERE k = 'channel_health_monitored_v1'");
     assert.equal(marker.v, true);
     await pool.query("DELETE FROM channel_health_state WHERE source_id = ?", [source]);

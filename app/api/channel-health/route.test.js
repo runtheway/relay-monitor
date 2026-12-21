@@ -31,10 +31,10 @@ hook.deregister();
 
 function session(t, fixture, options = {}) {
   const { rt } = fixture;
-  rt.store.auth = { isDefault: false };
+  rt.store.auth = { isDefault: false, username: "admin" };
   rt.sessions = {
     secret: "test-channel-actions-signing-key",
-    verify: (token) => token === "valid" ? { v: 1 } : token === "other" ? { v: 1, u: "其他用户" } : token === "expired" ? { v: 0 } : null,
+    verify: (token) => token === "valid" ? { v: 1, u: rt.store.auth.username } : token === "other" ? { v: 1, u: "其他用户" } : token === "expired" ? { v: 0 } : null,
     sessionVersion: () => 1,
   };
   rt.channelHealth = createChannelHealth(rt, { ...fixture, now: () => NOW, probe: async () => OK, ...options });
@@ -318,7 +318,7 @@ test("预览签名绑定登录人、时效和实时目录，内容变化时不�
   const invalid = await execute.POST(...request("POST", { body: { ownStationId: "own", previewHash: "x", confirmed: false } }));
   assert.equal(invalid.status, 400);
   const first = await (await f.preview([1])).json();
-  assert.equal((await f.execute(first.previewHash, "other")).status, 409);
+  assert.equal((await f.execute(first.previewHash, "other")).status, 403);
   const mutated = (first.previewHash.startsWith("a") ? "b" : "a") + first.previewHash.slice(1);
   assert.equal((await f.execute(mutated)).status, 409);
   f.advance(120000);

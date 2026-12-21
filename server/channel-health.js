@@ -8,7 +8,7 @@ import { ChannelHealthStore, channelHealthSourceId, CHANNEL_HEALTH_RETENTION_MS 
 import { ReconciliationRepository } from "./reconciliation-repository.js";
 import { channelHealthGroupMembers, channelHealthMonitoring, channelSummary, confirmedChannelAttribution, effectiveTestModels } from "./channel-health-view.js";
 import { reconcileChannelHealthAlerts } from "./channel-health-alerts.js";
-import { createChannelHealthActions, sameChannelStop } from "./channel-health-actions.js";
+import { createChannelHealthActions, frozenConfiguration, sameChannelStop } from "./channel-health-actions.js";
 
 const CONCURRENCY = 4;
 const SCAN_INTERVAL_MS = 60000;
@@ -48,7 +48,7 @@ export function createChannelHealth(rt, {
     }
     return { ...cachedContext, station, catalogue };
   }
-  const actions = createChannelHealthActions(rt, { context, store, now, ...actionProviders });
+  const actions = createChannelHealthActions(rt, { context, store, now, notify, ...actionProviders });
 
   const channelKeyOf = ({ sourceId }, channelId) => `${sourceId.toString("hex")}:${channelId}`;
   const activeJob = (ctx, channelId, model) => jobs.get(`${channelKeyOf(ctx, channelId)}:${hashModel(model)}`);
@@ -101,6 +101,10 @@ export function createChannelHealth(rt, {
       return;
     }
     const saved = (await store.states(job.sourceId, job.channelId)).get(job.channelId);
+    if (!job.restore && saved?.actionId) {
+      job.state = "cancelled";
+      return;
+    }
     if (!saved?.monitored && !job.restore) {
       job.state = "cancelled";
       job.reasonCode = "CHANNEL_NOT_MONITORED";
@@ -111,7 +115,18 @@ export function createChannelHealth(rt, {
       return;
     }
     const needsLiveRead = !!job.restore || cached.status === 2;
-    const channel = needsLiveRead ? await actions.read(ctx, job.channelId).catch(() => null) : cached;
+    if (saved?.grant && needsLiveRead && !job.restore) {
+      job.state = "cancelled";
+      return;
+    }
+    const managed = job.restore?.item.source === "balance";
+    async function readProbeChannel() {
+      const current = await actions.read(ctx, job.channelId).catch(() => null);
+      if (!managed || !current || frozenConfiguration(current, saved, job.restore.item)) return current;
+      await actions.invalidate(ctx, job.channelId, saved);
+      return null;
+    }
+    const channel = needsLiveRead ? await readProbeChannel() : cached;
     const configHash = channel && (channel.configHash ?? ownChannelConfigHash(channel));
     if (!channel || needsLiveRead && (channel.status !== 2 || job.restore && (
       channel.revision !== job.restore.item.revision || configHash !== job.restore.item.configHash || !sameChannelStop(channel, job.restore.item)))
@@ -122,12 +137,17 @@ export function createChannelHealth(rt, {
     const startRevision = channel.revision;
     job.channelRevision ??= startRevision;
     job.configHash ??= configHash;
+    if (managed) {
+      job.upstreamStationId = saved.grant.upstreamStationId;
+      await actions.prepareProbe(ctx, job);
+    }
     const result = await probe(ctx.station, job.channelId, {
       model: job.model, timeoutMs: config.channelHealthTimeoutMs,
       probeToken: rt.store.channelHealthProbeToken,
       probeUserId: config.channelHealthProbeUserId ?? (ctx.station.userId || ctx.catalogue.ownSource.accountId),
     });
-    const current = needsLiveRead ? await actions.read(ctx, job.channelId).catch(() => null) : null;
+    const finishedAtMs = now();
+    const current = needsLiveRead ? await readProbeChannel() : null;
     const afterCtx = context(job.ownStationId);
     const afterChannel = needsLiveRead ? current : afterCtx?.channels.get(job.channelId);
     if (!afterChannel || !afterCtx?.sourceId.equals(job.sourceId) || afterChannel.revision !== startRevision
@@ -140,14 +160,14 @@ export function createChannelHealth(rt, {
       Object.assign(job, { state: "restricted", retryAt: result.retryAt, reasonCode: result.reasonCode });
       return;
     }
-    const observedAtMs = now(), retryAt = !result.success && job.attemptNo === 1 && CHANNEL_FAILURES.has(result.reasonCode)
+    const observedAtMs = finishedAtMs, retryAt = !result.success && job.attemptNo === 1 && CHANNEL_FAILURES.has(result.reasonCode)
       ? observedAtMs + retryDelay() : null;
     const outcome = result.success
       ? result.latencyMs >= config.channelHealthSlowMs ? OUTCOME.slow : OUTCOME.healthy
       : job.attemptNo === 2 && CHANNEL_FAILURES.has(result.reasonCode) ? OUTCOME.failing : OUTCOME.unavailable;
     const attempt = {
       channelId: job.channelId, triggerKind: job.triggerKind, slotMs: job.slotMs,
-      attemptNo: job.attemptNo, observedAtMs, model: job.model, outcome, latencyMs: result.latencyMs, reasonCode: result.reasonCode, reasonDetail: result.reasonDetail ?? null,
+      attemptNo: job.attemptNo, observedAtMs, model: job.model, outcome, latencyMs: result.latencyMs, reasonCode: result.reasonCode, reasonDetail: managed ? null : result.reasonDetail ?? null,
     };
     await store.record(job.sourceId, attempt, (prior) => ({
       ...prior,
@@ -158,8 +178,10 @@ export function createChannelHealth(rt, {
       observedAtMs, latencyMs: result.success ? attempt.latencyMs : null, reasonCode: attempt.reasonCode, reasonDetail: attempt.reasonDetail,
       channelRevision: startRevision, configHash, channelStatus: channel.status, outcome, restoreActionId: job.restore?.id ?? null,
       ...(result.success ? { fault: false, lastSuccessAt: observedAtMs, determined: outcome === OUTCOME.slow ? "slow" : "healthy" } : {}),
-      ...(outcome === OUTCOME.failing ? { fault: true, faultReason: attempt.reasonCode } : {}),
+      ...(outcome === OUTCOME.failing ? { fault: true, faultReason: attempt.reasonCode,
+        faultAttempt: { slotMs: job.slotMs, triggerKind: job.triggerKind, attemptNo: job.attemptNo } } : {}),
     }));
+    if (managed) await actions.finishProbe(ctx, job, attempt, result.success);
     job.result = attempt;
     if (retryAt == null) {
       job.state = "complete";
@@ -192,10 +214,11 @@ export function createChannelHealth(rt, {
     return job;
   }
 
-  async function submit(ctx, channel, model, restoreActionId) {
+  async function submit(ctx, channel, model, restoreActionId, automatic = false) {
     const restore = restoreActionId ? await actions.restoreProbe(ctx, channel.id, restoreActionId) : null;
     if (!restore && ctx.catalogue.stale) return { reasonCode: "CATALOGUE_STALE" };
     const saved = (await store.states(ctx.sourceId, channel.id)).get(channel.id);
+    if (!restore && (saved?.actionId || saved?.grant && channel.status !== 1)) return { reasonCode: "RESTORE_NOT_OWNED" };
     if (!restore && !saved?.monitored) return { reasonCode: "CHANNEL_NOT_MONITORED" };
     const { effectiveModels } = effectiveTestModels(channel, saved);
     if (model !== undefined && !channel.models?.includes(model) && !effectiveModels.includes(model)) {
@@ -215,6 +238,9 @@ export function createChannelHealth(rt, {
       if (time < cooldownEnd) return { reasonCode: "PROBE_COOLDOWN", retryAt: cooldownEnd };
       const restriction = ownProbeRestriction(ctx.station.baseUrl, time);
       if (restriction) return restriction;
+    }
+    if (restore?.item.source === "balance" && active.some((job) => !job)) {
+      await actions.reserveProbes(ctx, restore, models.filter((_, i) => !active[i]), time, automatic);
     }
     const accepted = models.map((name, index) => {
       const job = active[index];
@@ -254,6 +280,7 @@ export function createChannelHealth(rt, {
     const removed = removals.get(source) ?? [];
     removals.delete(source);
     const initial = await store.states(ctx.sourceId);
+    await actions.inspect(ctx, initial);
     const intervalMs = config.channelHealthIntervalMinutes * 60000;
     const slotMs = Math.floor(time / intervalMs) * intervalMs;
     const pending = [];
@@ -322,7 +349,18 @@ export function createChannelHealth(rt, {
     } else tick().catch(logScanFailure);
   }
 
-  return { context, store, actions, submit, getJob, tick, wake, now };
+  async function balanceSaved(observation, amount) {
+    const own = selectOwnStation(rt).station;
+    const ctx = own && context(own.id);
+    if (ctx) await actions.observe(ctx, observation, amount, submit);
+  }
+
+  function probing(stationId) {
+    return [...jobs.values()].some((job) => job.restore?.item.source === "balance"
+      && (job.ownStationId === stationId || job.upstreamStationId === stationId) && job.state === "running");
+  }
+
+  return { context, store, actions, balanceSaved, probing, submit, getJob, tick, wake, now };
 }
 
 export function startChannelHealth(rt, dependencies) {

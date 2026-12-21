@@ -54,6 +54,13 @@ export type ChannelHealthItem = {
   restoreActionId?: string | null;
 };
 
+export type ChannelBalanceConfigResponse = {
+  channelId: number;
+  balanceEnabled: boolean;
+  allowLastRoute: boolean;
+  balanceVersion: string;
+};
+
 export type ChannelHealthIncident = {
   id: string;
   level: "upstream" | "key";
@@ -129,7 +136,12 @@ export type ChannelHealthDetailResponse = {
   asOf: number;
   range: "24h" | "7d";
   startMs: number;
-  summary: Omit<ChannelHealthItem, "availability24h" | "heartbeat">;
+  summary: Omit<ChannelHealthItem, "availability24h" | "heartbeat"> & ChannelBalanceConfigResponse & {
+    monitored: boolean;
+    blockedCode: string | null;
+    canRestore: boolean;
+    restoreActionId: string | null;
+  };
   supportedModels: string[];
   maxModels: number;
   modelSummaries: ModelHealthSummary[];
@@ -151,6 +163,28 @@ export type ChannelHealthSettings = {
 
 export type ChannelActionKind = "drain" | "restore";
 export type ChannelCoverageLevel = "covered_verified" | "covered_unprobed" | "uncovered";
+export type ChannelActionGapLevel = "verified" | "none" | "unknown";
+
+export type ChannelActionGap = {
+  group: string;
+  model: string;
+  level: ChannelActionGapLevel;
+};
+
+export type ChannelActionRetest = {
+  model: string;
+  success: boolean;
+  startedAtMs: number;
+  finishedAtMs: number;
+  errorCode?: string | null;
+};
+
+export type ChannelActionResolution = {
+  sessionActor: string;
+  observedStatus: number;
+  disposition: string;
+  resolvedAtMs: number;
+};
 
 export type ChannelActionPreviewItem = {
   channelId: number;
@@ -158,6 +192,7 @@ export type ChannelActionPreviewItem = {
   channelStatus: number | null;
   eligible: boolean;
   code: string | null;
+  blockedCode?: string | null;
   sourceActionId: string | null;
   requiredModels: string[];
   passedModels: string[];
@@ -197,16 +232,24 @@ export type ChannelActionCoverageCounts = {
 export type ChannelActionItemRecord = {
   channelId: number;
   name: string;
+  source?: string | null;
+  reason?: string | null;
   fromStatus: number;
   toStatus: number;
   observedStatus: number | null;
-  state: "not_sent" | "sending" | "confirmed" | "failed" | "unconfirmed";
+  confirmedAtMs?: number | null;
+  state: "not_sent" | "sending" | "confirmed" | "failed" | "unconfirmed" | "resolved";
   ack: "changed" | "unchanged" | "rejected" | "unknown" | null;
   code: string | null;
+  blockedCode?: string | null;
   scope?: string | null;
   requiredModels: string[];
   probes: ChannelActionProbeReceipt[];
   coverageCounts: ChannelActionCoverageCounts | null;
+  plannedGaps?: ChannelActionGap[] | null;
+  actualGaps?: ChannelActionGap[] | null;
+  retests?: ChannelActionRetest[] | null;
+  resolution?: ChannelActionResolution | null;
 };
 
 export type ChannelActionRecord = {
@@ -215,7 +258,7 @@ export type ChannelActionRecord = {
   action: ChannelActionKind;
   actor: string;
   sourceActionId: string | null;
-  status: "pending" | "confirmed" | "partial" | "unconfirmed" | "failed";
+  status: "pending" | "confirmed" | "partial" | "unconfirmed" | "failed" | "resolved";
   createdAtMs: number;
   updatedAtMs: number;
   items: ChannelActionItemRecord[];
@@ -223,7 +266,11 @@ export type ChannelActionRecord = {
 
 export type ChannelActionExecuteResponse = {
   action: ChannelActionRecord;
-  catalogueRefreshed: boolean;
+  catalogueRefreshed?: boolean;
+};
+
+export type ChannelActionResolveResponse = {
+  action: ChannelActionRecord;
 };
 
 export type ChannelActionListResponse = {
@@ -266,4 +313,23 @@ export function formatAvailability(value: number | null | undefined): string {
 export function reasonLabel(code: string | null | undefined): string {
   if (!code) return "";
   return COPY.reasonText[code] || "";
+}
+
+export function describeChannelHealthError(err: unknown, fallback: string): string {
+  if (!err || typeof err !== "object") return fallback;
+  const e = err as { code?: string; status?: number; scope?: string; payload?: { code?: string; scope?: string } };
+  const code = e.code || e.payload?.code || "";
+  const scope = typeof e.scope === "string" && e.scope
+    ? e.scope
+    : typeof e.payload?.scope === "string" && e.payload.scope
+      ? e.payload.scope
+      : "";
+  if (code === "ACCESS_TOKEN_SCOPE_DENIED" && scope) return COPY.actions.scopeMissingHint(scope);
+  if (code) {
+    const mapped = reasonLabel(code);
+    if (mapped) return mapped;
+  }
+  const status = typeof e.status === "number" ? e.status : NaN;
+  if (Number.isFinite(status) && COPY.httpError[status]) return COPY.httpError[status];
+  return fallback;
 }

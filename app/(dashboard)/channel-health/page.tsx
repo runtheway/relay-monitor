@@ -1091,6 +1091,10 @@ export default function ChannelHealthPage() {
         open={manageOpen}
         ownStationId={ownStationId}
         onClose={() => setManageOpen(false)}
+        onOpenDetail={(channelId) => {
+          setManageOpen(false);
+          setDetailTarget({ channelId });
+        }}
         onSaved={() => loadList(null, false, false)}
       />
 
