@@ -63,8 +63,7 @@ export function signedGrants(raw, approval) {
       || new Set(channels.map((row) => row.channelId)).size !== channels.length
       || !label(approval.reference) || !label(approval.approver) || !label(approval.writeProof) || !digest(approval.adminIdentity)
       || !Number.isSafeInteger(approval.windowStartMs) || !Number.isSafeInteger(approval.windowEndMs)
-      || approval.windowStartMs >= approval.windowEndMs || !Array.isArray(approval.dutyOperators)
-      || !approval.dutyOperators.length || !approval.dutyOperators.every(label) || approval.changesFrozen !== true) reject();
+      || approval.windowStartMs >= approval.windowEndMs || approval.changesFrozen !== true) reject();
   const enabled = channels.filter((row) => row.status === 1);
   const ruled = enabled.filter((row) => label(row.ruleId));
   const stopped = channels.filter((row) => row.status === 2);
@@ -81,7 +80,7 @@ export function signedGrants(raw, approval) {
     const baseline = row.status === 2 ? "stopped" : row.ruleId === null ? "unbound" : "eligible";
     return [channelId, { snapshot, stationId, namespace, channelId, baseline, pool, upstreamStationId, bindingHash, configHash,
       enabled: false, allowLastRoute: false, approvalRef: approval.reference, approver: approval.approver,
-      dutyOperators: approval.dutyOperators, windowStartMs: approval.windowStartMs, windowEndMs: approval.windowEndMs,
+      windowStartMs: approval.windowStartMs, windowEndMs: approval.windowEndMs,
       adminIdentity: approval.adminIdentity, writeProof: approval.writeProof }];
   }));
   for (const item of approval.channels) {

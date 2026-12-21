@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import mysql from "mysql2/promise";
 import { Store, stationBusinessVersion } from "../db/store.js";
-import { ownProbeRestriction, ownRequestState } from "../lib/own-request-budget.js";
+import { ingestAllowance, ownProbeRestriction, ownRequestState } from "../lib/own-request-budget.js";
 import { readOwnAdminDirectory } from "./own-helpers.js";
 import { redactDiagnostic } from "../lib/connection-test.js";
 import { History } from "../db/history.js";
@@ -172,11 +172,11 @@ test("冻结全部故障模型，任何超限、未完成、停前或过期复�
 });
 
 test("结案字段互斥、长度与整数状态，公有记录隐藏内部证据", () => {
-  const input = { actionId: randomUUID(), channelId: 1, dutyOperator: " 值班人 ", disposition: " 核对 ", observedStatus: 2, confirmed: true, action: "resolve" };
+  const input = { actionId: randomUUID(), channelId: 1, disposition: " 核对 ", observedStatus: 2, confirmed: true, action: "resolve" };
   for (const status of [1, 2, 3]) assert.equal(resolutionInput({ ...input, observedStatus: status }).disposition, "核对");
   assert.equal(resolutionInput({ ...input, disposition: "核".repeat(500) }).disposition.length, 500);
   for (const bad of [{ disposition: "" }, { disposition: " " }, { disposition: 1 }, { disposition: "核".repeat(501) },
-    { dutyOperator: " " }, { observedStatus: 4 }, { observedStatus: "1" }, { observedStatus: 1.2 }, { confirmed: false },
+    { sessionActor: "other" }, { observedStatus: 4 }, { observedStatus: "1" }, { observedStatus: 1.2 }, { confirmed: false },
     { previewHash: "x" }, { intentVerified: true }, { windowVerified: true }]) assert.equal(resolutionInput({ ...input, ...bad }), null);
   const { items: [item] } = actionRecord({ items: [{ channelId: 1, source: "balance", state: "not_sent",
     evidence: { sign: 1 }, bindingHash: "private", retests: [{ model: "m", attemptNo: 0 }] }] });
@@ -370,9 +370,15 @@ test("隔离 MySQL 8 重复迁移、原子回滚、单执行者、无审批拒�
       assert.equal(response.status, 400);
       assert.equal((await response.json()).code, "INVALID_REQUEST");
     }
+    const resolution = { ownStationId, action: "resolve", confirmed: true, actionId: randomUUID(), channelId: 1, observedStatus: 2, disposition: "核实" };
+    const other = randomUUID();
+    for (const response of [await handleChannelHealth(request("PATCH", toggles), rt, "config", { id: "1" }, other),
+      await handleChannelHealthActions(request("POST", resolution), rt, "execute", other)]) {
+      assert.equal(response.status, 403);
+      assert.equal((await response.json()).code, "PERMISSION_DENIED");
+    }
     for (const bad of [{ disposition: " " }, { disposition: "字".repeat(501) }, { observedStatus: 0 }, { previewHash: "invalid" }]) {
-      const response = await handleChannelHealthActions(request("POST", { ownStationId, action: "resolve", confirmed: true,
-        actionId: randomUUID(), channelId: 1, observedStatus: 2, disposition: "核实", dutyOperator: "值班人", ...bad }), rt, "execute", actor);
+      const response = await handleChannelHealthActions(request("POST", { ...resolution, ...bad }), rt, "execute", actor);
       assert.equal(response.status, 400);
       assert.equal((await response.json()).code, "INVALID_REQUEST");
     }
@@ -592,17 +598,16 @@ async function regressionSource(t, channelId) {
   assert.equal(channel.status, 1);
   const state = async () => (await store.states(sourceId, channelId)).get(channelId);
   const input = approval.channels.find(c => c.channelId === channelId);
-  const dutyOperator = approval.dutyOperators[0];
-  return { pool, rt, store, ctx, actions, request, channel, state, input, dutyOperator, raw, approval };
+  return { pool, rt, store, ctx, actions, request, channel, state, input, raw, approval };
 }
 
 async function nativeStop(t, f, balance, timeout) {
-  const { rt, store, ctx, actions, channel: c, state, input, dutyOperator } = f;
+  const { rt, store, ctx, actions, channel: c, state, input } = f;
   const { station, sourceId } = ctx;
   if (balance) {
     if (!(await state())?.grant) await store.importGrants(f.raw, f.approval);
     const saved = await state();
-    await store.configure(sourceId, c.id, saved.balanceVersion, true, true, dutyOperator, input.catalogueHash);
+    await store.configure(sourceId, c.id, saved.balanceVersion, true, true, rt.store.auth.username, input.catalogueHash);
   }
   const item = { channelId: c.id, name: c.name, fromStatus: 1, toStatus: 2, revision: c.revision, configHash: c.configHash,
     state: "sending", requiredModels: [c.testModel], ...(balance && { source: "balance", planId: randomUUID(),
@@ -639,7 +644,7 @@ async function nativeStop(t, f, balance, timeout) {
   const observedStatus = (await actions.read(ctx, c.id)).status;
   assert.equal(observedStatus, 2);
   t.diagnostic(`渠道 #${c.id} 原生写 ${events[0].requestId ?? events[0].errorAfterMs + "ms 超时"}，回读 ${observedStatus}`);
-  return { action: "resolve", actionId: row.id, channelId: c.id, dutyOperator, observedStatus, disposition: "已实查隔离源站", confirmed: true };
+  return { action: "resolve", actionId: row.id, channelId: c.id, observedStatus, disposition: "已实查隔离源站", confirmed: true };
 }
 
 test("终验 同源跨池并发停用在锁内作废旧目录，重读后保留最后一路", async t => {
@@ -713,14 +718,13 @@ async function withNotices({ rt, ctx }, run) {
   }
 }
 
-test("终验 余额治理拒绝未签核值班人，结案重算缺口并在锁外通知，迟到保存保留结案", async t => {
+test("终验 余额治理按管理会话结案，重算缺口并在锁外通知，迟到保存保留结案", async t => {
   const f = await regressionSource(t, 1);
   const { store, ctx, request } = f;
   const input = await nativeStop(t, f, true, true);
   const stale = await store.getAction(ctx.sourceId, input.actionId);
   assert.equal(stale.items[0].state, "unconfirmed");
-  const denied = await request("execute", null, { ...input, dutyOperator: randomUUID() }, 403);
-  assert.equal(denied.code, "BALANCE_DUTY_DENIED");
+  await request("execute", null, { ...input, sessionActor: randomUUID() }, 400);
   assert.equal((await f.state()).actionId, stale.id);
   assert.equal((await f.actions.read(ctx, 3)).name, "gov79-3");
   assert.ok((await updateOwnChannelStatus(ctx.station, 3, 2)).changed);
@@ -737,7 +741,11 @@ test("终验 余额治理拒绝未签核值班人，结案重算缺口并在锁�
     const actual = await store.getAction(ctx.sourceId, stale.id);
     assert.deepEqual([actual.status, actual.items[0].state, action.items[0].actualGaps.map(p => p.level),
       notices.map(n => n.locked)], ["resolved", "resolved", ["none", "none"], [false]]);
-    assert.equal(actual.items[0].resolution.disposition, input.disposition);
+    const { resolvedAtMs } = action.items[0].resolution;
+    assert.ok(resolvedAtMs >= stale.updatedAtMs && resolvedAtMs <= Date.now());
+    assert.deepEqual(actual.items[0].resolution, { sessionActor: f.rt.store.auth.username,
+      observedStatus: input.observedStatus, disposition: input.disposition, resolvedAtMs });
+    assert.deepEqual(action.items[0].resolution, actual.items[0].resolution);
     assert.match(notices[0].body, /实际.*无备用.*已停用/);
     assert.ok(notices[0].body.includes(stale.items[0].planId));
     assert.ok(!(await f.state()).actionId && (await f.state()).grant.invalidated);
@@ -789,7 +797,7 @@ test("终验 实读目标在 Agent 两侧变更立即撤权，改回后旧授权
   }
   const saved = await checkInvalidated(t, f, current);
   await assert.rejects(actions.restoreProbe(ctx, 4, stop.actionId), { code: "RESTORE_NOT_OWNED" });
-  await assert.rejects(f.store.configure(ctx.sourceId, 4, saved.balanceVersion, true, false, f.dutyOperator), { code: "BALANCE_APPROVAL_REQUIRED" });
+  await assert.rejects(f.store.configure(ctx.sourceId, 4, saved.balanceVersion, true, false, rt.store.auth.username), { code: "BALANCE_APPROVAL_REQUIRED" });
 });
 
 function nativeConfig(ctx, c) {
@@ -876,7 +884,8 @@ test("终验 Agent 两侧前序状态变化与多目标配置变更并存，全�
 
 async function probeResult(f, stop) {
   const id = f.channel.id;
-  await until("本机探测限流恢复", () => !ownProbeRestriction(f.ctx.station.baseUrl), 190000, 500);
+  // 隔离站单页目录核对用 5 次请求，另有两次详情、一次管理员自查和一次专测。
+  await until("本机探测限流恢复", () => ingestAllowance(f.ctx.station.baseUrl).allowed >= 9, 190000, 500);
   const { jobId } = await f.request("submit", id, { restoreActionId: stop.actionId }, 202);
   return until("专测结束", async () => {
     const job = await f.request("job", id, { jobId });
@@ -927,10 +936,30 @@ async function readyRestore(t, id) {
   assert.equal(job.state, "complete");
   const { previewHash, blockedCode } = await f.request("preview", null, { action: "restore", channelIds: [id] });
   assert.ok(previewHash, blockedCode);
-  const execute = () => f.request("execute", null, { previewHash, confirmed: true, intentVerified: true,
-    windowVerified: true, dutyOperator: f.dutyOperator });
-  return { ...f, stop, execute };
+  const body = { previewHash, confirmed: true, intentVerified: true, windowVerified: true };
+  return { ...f, stop, body, execute: () => f.request("execute", null, body) };
 }
+
+test("终验 恢复记录当前管理会话，拒绝冒名和跨账号重放，同一预览只发送一次", async t => {
+  const { ctx, rt, store, actions, request, body, execute } = await readyRestore(t, 22);
+  const events = traceTransport(t, ctx.station.baseUrl, null, null);
+  await request("execute", null, { previewHash: body.previewHash, confirmed: true }, 400);
+  for (const bad of [{ intentVerified: false }, { windowVerified: false }, { sessionActor: randomUUID() }]) {
+    await request("execute", null, { ...body, ...bad }, 400);
+  }
+  const { action } = await execute();
+  assert.equal(action.actor, rt.store.auth.username);
+  assert.equal(action.items[0].state, "confirmed");
+  const [item] = (await store.getAction(ctx.sourceId, action.id)).items;
+  assert.equal(item.sessionActor, action.actor);
+  assert.ok(item.intentVerified && item.windowVerified);
+  await assert.rejects(actions.execute(ctx, body.previewHash, randomUUID(), body), { code: "ACTION_PREVIEW_STALE" });
+  assert.deepEqual(await execute(), { action, catalogueRefreshed: false });
+  const posts = events.filter(e => e.method === "POST" && e.path === "/api/channel/22/status");
+  assert.equal(posts.length, 1);
+  assert.equal((await actions.read(ctx, 22)).status, 1);
+  t.diagnostic(`#22 POST ${posts[0].requestId}，回读 1，重放无重复 POST`);
+});
 
 for (const [id, field, expected] of [[13, "代次", "BALANCE_VERSION_CONFLICT"], [14, "引用", "CHANNEL_ACTION_BUSY"]]) {
   test(`终验 sending 已提交，等待执行者检查时${field}失效，中止原生恢复`, async t => {
@@ -1174,7 +1203,7 @@ for (const [id, renew] of [[18, false], [19, true]]) {
       } finally {
         change({});
       }
-      closed = await store.configure(ctx.sourceId, id, prior.balanceVersion, false, false, f.dutyOperator);
+      closed = await store.configure(ctx.sourceId, id, prior.balanceVersion, false, false, rt.store.auth.username);
       assert.equal(closed.balanceVersion, String(BigInt(prior.balanceVersion) + 1n));
       if (renew) await store.importGrants(f.raw, { ...f.approval, reference,
         channels: [{ ...f.input, expectedVersion: closed.balanceVersion }] });
@@ -1189,7 +1218,7 @@ for (const [id, renew] of [[18, false], [19, true]]) {
     const { items: [item] } = await store.getAction(ctx.sourceId, stop.actionId);
     assert.equal(channel.status, 1);
     assert.ok(frozenConfiguration(channel, saved, item));
-    const enable = store.configure(ctx.sourceId, id, saved.balanceVersion, true, false, f.dutyOperator, f.input.catalogueHash);
+    const enable = store.configure(ctx.sourceId, id, saved.balanceVersion, true, false, rt.store.auth.username, f.input.catalogueHash);
     if (renew) assert.equal((await enable).balanceEnabled, true);
     else await assert.rejects(enable, { status: 403, code: "BALANCE_APPROVAL_REQUIRED" });
     const current = await f.state();
@@ -1199,15 +1228,15 @@ for (const [id, renew] of [[18, false], [19, true]]) {
 }
 
 async function operatorDecision(routes, actionId, operation, deadline, since) {
-  console.log(`等待隔离值班人核验 ${operation}，原动作 ${actionId}，请在指定确认文件提交本次决定`);
-  return until("值班确认", async () => {
+  console.log(`等待管理员核验 ${operation}，原动作 ${actionId}，请在指定确认文件提交本次决定`);
+  return until("管理员确认", async () => {
     const raw = await readFile(routes.confirmationFile, "utf8").catch((error) => {
       if (error.code !== "ENOENT") throw error;
     });
     if (!raw) return;
     const input = JSON.parse(raw);
     if (input.actionId !== actionId || input.action !== operation || !(input.verifiedAtMs >= since && input.verifiedAtMs <= Date.now())) return;
-    assert.ok(input.confirmed === true && input.dutyOperator === routes.dutyOperator);
+    assert.equal(input.confirmed, true);
     return input;
   }, deadline - Date.now());
 }
@@ -1349,12 +1378,12 @@ test("F6/F9 从真实启用渠道触发耗尽停用、营业中断、专测和�
     "BALANCE_TEST_ROUTES", "BALANCE_WRITE_DISABLED", "BALANCE_TEST_RELAY_PASSWORD", "BALANCE_TEST_SECRET_KEY"]);
   const routes = await readInput("BALANCE_TEST_ROUTES");
   if (process.env.BALANCE_TEST_ACCOUNTING) assert.ok(frozen?.imported, "冻结账务未通过，暂停实发");
-  const { stationId, channelId, restopId, timeoutId, model, group, baseUrl, dutyOperator } = routes;
+  const { stationId, channelId, restopId, timeoutId, model, group, baseUrl } = routes;
   const { raw, approval, sourceId, entries } = await grantInputs();
   const ids = [channelId, restopId, timeoutId].filter((id) => id != null);
   const grant = entries.get(channelId);
   assert.ok(routes.isolated === true && routes.paidRequestsApproved === true && routes.confirmationFile
-    && routes.approvalRef === approval.reference && approval.dutyOperators.includes(dutyOperator)
+    && routes.approvalRef === approval.reference
     && grant?.models.includes(model) && approval.stationId === stationId && grant.combinations.some((p) => p.model === model && p.group === group)
     && routes.customerRequest?.model === model && routes.customerRequest.stream !== true
     && routes.wsMessage?.type === "response.create" && (routes.wsMessage.response?.model ?? routes.wsMessage.model) === model
@@ -1492,13 +1521,13 @@ test("F6/F9 从真实启用渠道触发耗尽停用、营业中断、专测和�
     const observed = await read(timeoutId);
     assert.ok(decision.channelId === timeoutId && decision.noInFlight === true && observed.status === decision.observedStatus);
     const { disposition, observedStatus } = decision;
-    const resolution = { action: "resolve", actionId: drain.id, channelId: timeoutId, confirmed: true, dutyOperator, disposition, observedStatus };
-    await request("execute", null, { ...resolution, dutyOperator: randomUUID() }, 403);
+    const resolution = { action: "resolve", actionId: drain.id, channelId: timeoutId, confirmed: true, disposition, observedStatus };
+    await request("execute", null, { ...resolution, sessionActor: randomUUID() }, 400);
     const { action } = await request("execute", null, resolution);
     const item = action.items.find((i) => i.channelId === timeoutId);
     assert.equal(item.state, "resolved");
-    assert.deepEqual(Object.keys(item.resolution).sort(), ["disposition", "dutyOperator", "observedStatus", "resolvedAtMs", "sessionActor"]);
-    assert.ok(item.resolution.dutyOperator === dutyOperator && item.resolution.sessionActor === rt.store.auth.username
+    assert.deepEqual(Object.keys(item.resolution).sort(), ["disposition", "observedStatus", "resolvedAtMs", "sessionActor"]);
+    assert.ok(item.resolution.sessionActor === rt.store.auth.username
       && item.resolution.observedStatus === observedStatus && item.resolution.disposition && item.resolution.resolvedAtMs >= timeout.start);
     assert.deepEqual((await record(drain.id)).items.find((i) => i.channelId === timeoutId).resolution, item.resolution);
     const after = await state(timeoutId);
@@ -1509,7 +1538,7 @@ test("F6/F9 从真实启用渠道触发耗尽停用、营业中断、专测和�
   if (restopId) {
     const initial = drain.items.find((i) => i.channelId === restopId);
     assert.equal(initial.state, "confirmed");
-    console.log(`等待值班人通过隔离原生管理台核验意图后启用并再次停用 #${restopId}`);
+    console.log(`等待管理员通过隔离原生管理台核验意图后启用并再次停用 #${restopId}`);
     await until("原生重停痕迹", async () => {
       const channel = await read(restopId);
       return channel.status === 2 && !sameChannelStop(channel, initial);
@@ -1573,11 +1602,11 @@ test("F6/F9 从真实启用渠道触发耗尽停用、营业中断、专测和�
     const started = Date.now();
     const exhausted = await preview(channelId);
     assert.ok(exhausted.previewHash);
-    console.log("专测后额度耗尽分支，等待值班人核实停用意图和窗口");
+    console.log("专测后额度耗尽分支，等待管理员核实停用意图和窗口");
     const verified = await operatorDecision(routes, drain.id, "restore", Math.min(cutoff, exhausted.expiresAtMs), started);
     assert.ok(verified.channelId === channelId && verified.intentVerified === true && verified.windowVerified === true);
     assert.ok((await readBalanceEvidence(supplier))?.sign <= 0);
-    const refused = await request("execute", null, { previewHash: exhausted.previewHash, confirmed: true, dutyOperator,
+    const refused = await request("execute", null, { previewHash: exhausted.previewHash, confirmed: true,
       intentVerified: verified.intentVerified, windowVerified: verified.windowVerified }, 409);
     assert.equal(refused.code, "BALANCE_UNVERIFIED");
     assert.equal(posts(channelId).length, 1);
@@ -1593,14 +1622,15 @@ test("F6/F9 从真实启用渠道触发耗尽停用、营业中断、专测和�
     && tested.requiredModels.every((m) => proposal.expiresAtMs <= attempts.findLast((a) => a.model === m).finishedAtMs + 600000));
   const legacy = { previewHash: proposal.previewHash, confirmed: true };
   await request("execute", null, legacy, 400);
-  await request("execute", null, { ...legacy, dutyOperator, intentVerified: true, windowVerified: false }, 400);
-  await request("execute", null, { ...legacy, dutyOperator: randomUUID(), intentVerified: true, windowVerified: true }, 403);
+  await request("execute", null, { ...legacy, intentVerified: true, windowVerified: false }, 400);
+  await request("execute", null, { ...legacy, sessionActor: randomUUID(), intentVerified: true, windowVerified: true }, 400);
   assert.equal(posts(channelId).length, 1);
   const confirmation = await operatorDecision(routes, drain.id, "restore", Math.min(cutoff, proposal.expiresAtMs), previewStarted);
   assert.ok(confirmation.channelId === channelId && confirmation.intentVerified === true && confirmation.windowVerified === true);
   ensureWindow();
-  const body = { ...legacy, dutyOperator, intentVerified: confirmation.intentVerified, windowVerified: confirmation.windowVerified };
+  const body = { ...legacy, intentVerified: confirmation.intentVerified, windowVerified: confirmation.windowVerified };
   const { action } = await request("execute", null, body);
+  assert.equal(action.actor, rt.store.auth.username);
   assert.equal(action.sourceActionId, drain.id);
   const [restored] = action.items;
   assert.ok(restored.state === "confirmed" && restored.ack === "changed" && restored.fromStatus === 2 && restored.observedStatus === 1);

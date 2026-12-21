@@ -433,12 +433,11 @@ export function createChannelHealthActions(rt, {
     return item.plannedGaps.map(gap => ({ ...gap, level: "unknown" }));
   }
 
-  async function resolve(ctx, input, actor) {
-    const { channelId, observedStatus, dutyOperator } = input;
+  async function resolve(ctx, input, sessionActor) {
+    const { channelId, observedStatus } = input;
     const check = (saved, item) => {
       if (!saved?.actionId) throw actionError("NOT_FOUND", 404);
       if (saved.actionId !== input.actionId || item?.state !== "unconfirmed") throw actionError("CHANNEL_ACTION_BUSY");
-      if (item.source === "balance" && !saved.grant?.dutyOperators?.includes(dutyOperator)) throw actionError("BALANCE_DUTY_DENIED", 403);
     };
     const saved = (await store.states(ctx.sourceId, channelId)).get(channelId);
     const previous = saved?.actionId && await store.getAction(ctx.sourceId, saved.actionId);
@@ -460,7 +459,7 @@ export function createChannelHealthActions(rt, {
         const disposition = redactDiagnostic(input.disposition, [ctx.station, { accessToken: process.env.BALANCE_ADMIN_TOKEN },
           { accessToken: rt.store.channelHealthProbeToken }]);
         Object.assign(saved.item, { state: "resolved", observedStatus, code: null, resolution: {
-          observedStatus, disposition, dutyOperator, sessionActor: actor, resolvedAtMs: now(),
+          sessionActor, observedStatus, disposition, resolvedAtMs: now(),
         } });
         saved.action.status = finalStatus(saved.action.items);
         saved.action.updatedAtMs = now();
@@ -554,7 +553,7 @@ export function createChannelHealthActions(rt, {
         const result = finalize([id], [{ channelId: id, name: target.name, channelStatus: target.status, eligible: !code, code, blockedCode: code,
           sourceActionId: row.id, requiredModels: item.requiredModels, passedModels: probes.map((p) => p.model) }],
           new Map([[id, target]]), { sourceActionId: row.id, probes });
-        result.balance = true;
+        result.grant = saved.grant;
         result.expires = Math.min(...probes.map((p) => p.observedAtMs + RESTORE_AGE));
         result.digest = hash([result.digest, saved.balanceVersion, item.bindingHash, item.balanceConfig, balanceWriteEpoch()]);
         Object.assign(result.targets[0], { source: "balance", reason: "ACCOUNT_EXHAUSTED", version: item.version,
@@ -629,7 +628,7 @@ export function createChannelHealthActions(rt, {
       let previewHash = null;
       if (!blockedCode) {
         const payload = Buffer.from(JSON.stringify({ actor, actionId, sourceId: ctx.sourceId.toString("hex"),
-          action: input.action, channelIds: selectedChannelIds, expiresAtMs, digest, balance: result.balance })).toString("base64url");
+          action: input.action, channelIds: selectedChannelIds, expiresAtMs, digest, balance: !!result.grant })).toString("base64url");
         previewHash = `${payload}.${sign(payload).toString("base64url")}`;
       }
       return { action: input.action, previewHash, expiresAtMs, selectedChannelIds, candidateCount, blockedCode, items, coverage };
@@ -1023,31 +1022,26 @@ export function createChannelHealthActions(rt, {
     if (!encoded || !timingSafeEqual(sign(encoded[1]), Buffer.from(encoded[2], "base64url"))) throw actionError("ACTION_PREVIEW_STALE");
     const signed = JSON.parse(Buffer.from(encoded[1], "base64url").toString("utf8"));
     if (signed.actor !== actor || signed.sourceId !== ctx.sourceId.toString("hex")) throw actionError("ACTION_PREVIEW_STALE");
-    const id = signed.channelIds[0];
-    let grant;
-    if (signed.balance) {
-      if (confirmation?.intentVerified !== true || confirmation.windowVerified !== true || !confirmation.dutyOperator) {
-        throw actionError("INVALID_REQUEST", 400);
-      }
-      grant = (await store.states(ctx.sourceId, id)).get(id)?.grant;
-      if (!grant?.dutyOperators.includes(confirmation.dutyOperator)) throw actionError("BALANCE_DUTY_DENIED", 403);
+    if (signed.balance && (confirmation?.intentVerified !== true || confirmation.windowVerified !== true)) {
+      throw actionError("INVALID_REQUEST", 400);
     }
     const existing = await store.getAction(ctx.sourceId, signed.actionId);
-    if (existing && signed.balance && existing.items[0].dutyOperator !== confirmation.dutyOperator) throw actionError("BALANCE_DUTY_DENIED", 403);
     if (existing) return { action: actionRecord(existing), catalogueRefreshed: false };
     if (signed.expiresAtMs <= now()) throw actionError("ACTION_PREVIEW_STALE");
     const version = statusVersion(rt, ctx.station.id);
     const result = await plan(ctx, signed);
     if (result.blockedCode || result.digest !== signed.digest) throw actionError("ACTION_PREVIEW_STALE");
+    const { grant } = result;
     const epoch = balanceWriteEpoch();
     let facts, connection;
     if (signed.balance) {
+      const [id] = signed.channelIds;
       writable(epoch);
       await store.executor();
       connection = await admin(ctx, grant);
       facts = await directory(ctx, grant.pool, [id]);
       await checkStopped(ctx, facts, id, result.targets[0], result.sourceActionId);
-      Object.assign(result.targets[0], { dutyOperator: confirmation.dutyOperator, intentVerified: true, windowVerified: true });
+      Object.assign(result.targets[0], { sessionActor: actor, intentVerified: true, windowVerified: true });
     }
     let sent = false, settle = false;
     const row = await withChannelHealthActionLock(rt, ctx.station.id, async () => {

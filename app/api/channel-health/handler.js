@@ -39,7 +39,7 @@ export async function handleChannelHealth(request, rt, operation, params, actor)
     if (!id || typeof balanceEnabled !== "boolean" || typeof allowLastRoute !== "boolean" || allowLastRoute && !balanceEnabled
         || typeof expectedVersion !== "string" || !/^(0|[1-9]\d{0,19})$/.test(expectedVersion)
         || BigInt(expectedVersion) > 18446744073709551615n || Object.keys(configBody).length !== 3) return invalid();
-    if (!actor || actor !== rt.store.auth.username) return actionFailure({ code: "BALANCE_DUTY_DENIED", status: 403 });
+    if (!actor || actor !== rt.store.auth.username) return actionFailure({ code: "PERMISSION_DENIED", status: 403 });
     try {
       const source = ctx ?? (!balanceEnabled && { station, sourceId: await service.store.originalSource(ownStationId, id) });
       if (!source) return actionFailure({ code: "CATALOGUE_UNVERIFIED" });

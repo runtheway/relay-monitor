@@ -21,13 +21,12 @@ export function actionFailure(error) {
 
 export function resolutionInput(body) {
   const { actionId, observedStatus, confirmed } = body;
-  const dutyOperator = typeof body.dutyOperator === "string" ? body.dutyOperator.trim() : "";
   const disposition = typeof body.disposition === "string" ? body.disposition.trim() : "";
   if (body.action !== "resolve" || confirmed !== true || !isActionId(actionId) || !channelId(body.channelId)
-      || ![1, 2, 3].includes(observedStatus) || !dutyOperator || !disposition || [...disposition].length > 500
+      || ![1, 2, 3].includes(observedStatus) || !disposition || [...disposition].length > 500
       || Object.keys(body).some((key) => !["ownStationId", "action", "actionId", "channelId", "observedStatus",
-        "disposition", "dutyOperator", "confirmed"].includes(key))) return null;
-  return { actionId, channelId: body.channelId, observedStatus, disposition, dutyOperator };
+        "disposition", "confirmed"].includes(key))) return null;
+  return { actionId, channelId: body.channelId, observedStatus, disposition };
 }
 
 export async function handleChannelHealthActions(request, rt, operation, actor) {
@@ -45,12 +44,17 @@ export async function handleChannelHealthActions(request, rt, operation, actor) 
   const { station, conflict } = selectOwnStation(rt);
   if (conflict) return Response.json(conflict, { status: 409 });
   if (station?.id !== stationId) return notFound();
-  if (rt.store.auth.username && actor !== rt.store.auth.username) return actionFailure({ code: "BALANCE_DUTY_DENIED", status: 403 });
-  let ctx = service.context(stationId);
-  if (!ctx && operation === "execute" && body.action === "resolve") {
-    if (!resolutionInput(body)) return invalid();
+  const resolving = operation === "execute" && body.action === "resolve";
+  if (!actor || (rt.store.auth.username || resolving) && actor !== rt.store.auth.username) {
+    return actionFailure({ code: "PERMISSION_DENIED", status: 403 });
+  }
+  const ctx = service.context(stationId);
+  if (resolving) {
+    const input = resolutionInput(body);
+    if (!input) return invalid();
     try {
-      ctx = { station, sourceId: await service.store.actionSource(stationId, body.actionId) };
+      const source = ctx ?? { station, sourceId: await service.store.actionSource(stationId, input.actionId) };
+      return Response.json(await service.actions.resolve(source, input, actor));
     } catch (error) {
       return actionFailure(error);
     }
@@ -77,19 +81,11 @@ export async function handleChannelHealthActions(request, rt, operation, actor) 
     return Response.json({ items: page.map(actionRecord), nextCursor: rows.length > limit ? `${last.createdAtMs}:${last.id}` : null });
   }
   if (operation === "execute") {
-    if (body.action === "resolve") {
-      const input = resolutionInput(body);
-      if (!input) return invalid();
-      if (!actor || actor !== rt.store.auth.username) return actionFailure({ code: "BALANCE_DUTY_DENIED", status: 403 });
-      return service.actions.resolve(ctx, input, actor).then((result) => Response.json(result), actionFailure);
-    }
     const { previewHash, confirmed, intentVerified, windowVerified } = body;
-    const dutyOperator = typeof body.dutyOperator === "string" ? body.dutyOperator.trim() : "";
     if (confirmed !== true || typeof previewHash !== "string" || !previewHash || previewHash.length > 4096
-        || ("intentVerified" in body || "windowVerified" in body || "dutyOperator" in body)
-          && (!dutyOperator || intentVerified !== true || windowVerified !== true)
-        || Object.keys(body).some((key) => !["ownStationId", "previewHash", "confirmed", "dutyOperator", "intentVerified", "windowVerified"].includes(key))) return invalid();
-    return service.actions.execute(ctx, previewHash, actor, { dutyOperator, intentVerified, windowVerified })
+        || ("intentVerified" in body || "windowVerified" in body) && (intentVerified !== true || windowVerified !== true)
+        || Object.keys(body).some((key) => !["ownStationId", "previewHash", "confirmed", "intentVerified", "windowVerified"].includes(key))) return invalid();
+    return service.actions.execute(ctx, previewHash, actor, { intentVerified, windowVerified })
       .then((result) => Response.json(result), actionFailure);
   }
   const { action, channelIds, incidentId } = body;
