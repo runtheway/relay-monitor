@@ -168,7 +168,11 @@ export function actionRecord(row) {
       source, reason, confirmedAtMs, plannedGaps, actualGaps, retests, resolution, planId, blockedCode }) => ({
       channelId, name, fromStatus, toStatus, observedStatus, state, ack, code, scope: scope ?? null, requiredModels, probes, coverageCounts,
       source: source ?? "health", reason: reason ?? null, confirmedAtMs: confirmedAtMs ?? null, planId: planId ?? null,
-      plannedGaps: plannedGaps ?? [], actualGaps: actualGaps ?? [], blockedCode: blockedCode ?? code ?? null, resolution: resolution ?? null,
+      plannedGaps: plannedGaps ?? [], actualGaps: actualGaps ?? [], blockedCode: blockedCode ?? code ?? null,
+      resolution: resolution == null ? null : {
+        sessionActor: resolution.sessionActor, observedStatus: resolution.observedStatus,
+        disposition: resolution.disposition, resolvedAtMs: resolution.resolvedAtMs,
+      },
       retests: (retests ?? []).filter((r) => r.finishedAtMs != null).map(({ model, success, startedAtMs, finishedAtMs, errorCode }) =>
         ({ model, success, startedAtMs, finishedAtMs, errorCode: errorCode ?? null })),
     })),

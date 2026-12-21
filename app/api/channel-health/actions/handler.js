@@ -44,12 +44,11 @@ export async function handleChannelHealthActions(request, rt, operation, actor) 
   const { station, conflict } = selectOwnStation(rt);
   if (conflict) return Response.json(conflict, { status: 409 });
   if (station?.id !== stationId) return notFound();
-  const resolving = operation === "execute" && body.action === "resolve";
-  if (!actor || (rt.store.auth.username || resolving) && actor !== rt.store.auth.username) {
+  if (typeof actor !== "string" || !actor.trim() || actor !== rt.store.auth?.username) {
     return actionFailure({ code: "PERMISSION_DENIED", status: 403 });
   }
   const ctx = service.context(stationId);
-  if (resolving) {
+  if (operation === "execute" && body.action === "resolve") {
     const input = resolutionInput(body);
     if (!input) return invalid();
     try {

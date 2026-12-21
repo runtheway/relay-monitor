@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { channel } from "node:diagnostics_channel";
 import { setTimeout as delay } from "node:timers/promises";
 import { once } from "node:events";
+import { registerHooks } from "node:module";
 import WebSocket from "next/dist/compiled/ws/index.js";
 import { randomUUID } from "node:crypto";
 import { readFile, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -18,7 +19,7 @@ import { readOwnAdminDirectory } from "./own-helpers.js";
 import { redactDiagnostic } from "../lib/connection-test.js";
 import { History } from "../db/history.js";
 import { loadSecretKey } from "../db/secrets.js";
-import { SessionManager, verifyPassword } from "../lib/auth.js";
+import { COOKIE_NAME, SessionManager, verifyPassword } from "../lib/auth.js";
 import { OwnLogStore } from "./own-log-store.js";
 import { ReconciliationRepository } from "./reconciliation-repository.js";
 import { createReconciliationModule } from "./reconciliation.js";
@@ -548,31 +549,46 @@ test("F6 隔离 rc.51 原生管理员自查、目录实读和未授权访问", a
   });
 });
 
-async function consoleClient(pool, routes) {
+// Node ESM 需要显式扩展名，路由使用安装的 Next.js 和实际 withAuth。
+const nextServer = registerHooks({
+  resolve(specifier, context, next) {
+    return next(specifier === "next/server" ? "next/server.js" : specifier, context);
+  },
+});
+const actionRoutes = {
+  list: (await import("../app/api/channel-health/actions/route.js")).GET,
+  preview: (await import("../app/api/channel-health/actions/preview/route.js")).POST,
+  execute: (await import("../app/api/channel-health/actions/execute/route.js")).POST,
+};
+nextServer.deregister();
+
+async function consoleClient(t, pool, routes) {
   const store = await loadStore(pool), auth = store.auth;
   assert.ok(!auth.isDefault && await verifyPassword(process.env.BALANCE_TEST_RELAY_PASSWORD, auth.salt, auth.hash));
   const sessions = new SessionManager(null);
   sessions.secret = store.sessionSecret;
   const cookie = sessions.issue(auth.username, sessions.sessionVersion(auth));
+  const session = sessions.verify(cookie);
+  assert.ok(session?.u === auth.username && session.v === sessions.sessionVersion(auth));
   const history = await new History(pool, () => store.settings.historyRetentionDays).load();
   const rt = { pool, store, history, sessions };
   rt.channelOnboarding = await createChannelOnboardingModule(rt).load();
   rt.reconciliation = createReconciliationModule(rt);
   rt.channelHealth = createChannelHealth(rt);
+  globalThis.__RELAY_RT = Promise.resolve(rt);
+  t.after(() => { delete globalThis.__RELAY_RT; });
   const ownStationId = routes.stationId;
-  const request = async (op, id, data, status = 200) => {
-    const session = sessions.verify(cookie);
-    assert.ok(session?.u === auth.username && session.v === sessions.sessionVersion(auth));
-    const actions = ["list", "execute", "preview"].includes(op);
-    const route = actions ? (op === "list" ? "actions" : "actions/" + op)
+  const request = async (op, id, data, status = 200, token = cookie) => {
+    const actionRoute = actionRoutes[op];
+    const route = actionRoute ? (op === "list" ? "actions" : "actions/" + op)
       : id + ({ config: "/config", submit: "/probe", job: "/probe", detail: "" })[op];
     const method = { config: "PATCH", submit: "POST", execute: "POST", preview: "POST" }[op] ?? "GET";
     const query = new URLSearchParams({ ownStationId, ...(method === "GET" && data) });
     const req = new Request("https://localhost/api/channel-health/" + route + "?" + query, {
-      method, headers: { "content-type": "application/json" },
-      ...(method === "GET" ? {} : { body: JSON.stringify(actions ? { ownStationId, ...data } : data) }),
+      method, headers: { "content-type": "application/json", cookie: `${COOKIE_NAME}=${token}` },
+      ...(method === "GET" ? {} : { body: JSON.stringify(actionRoute ? { ownStationId, ...data } : data) }),
     });
-    const response = actions ? await handleChannelHealthActions(req, rt, op, session.u)
+    const response = actionRoute ? await actionRoute(req)
       : await handleChannelHealth(req, rt, op, { id: String(id) }, session.u);
     const result = await response.json();
     assert.equal(response.status, status, `${op} HTTP ${response.status} ${result.code ?? ""}`);
@@ -587,7 +603,7 @@ async function regressionSource(t, channelId) {
   const { raw, approval, sourceId } = await grantInputs();
   const { stationId } = approval;
   assert.equal(process.env.BALANCE_TEST_REGRESSION, stationId);
-  const { rt, request } = await consoleClient(pool, { stationId });
+  const { rt, request } = await consoleClient(t, pool, { stationId });
   const { actions, store } = rt.channelHealth, ctx = rt.channelHealth.context(stationId);
   assert.ok(ctx.sourceId.equals(sourceId) && ctx.station.baseUrl === process.env.BALANCE_ADMIN_BASE_URL
     && new URL(ctx.station.baseUrl).hostname === "127.0.0.1" && balanceWriteEpoch()
@@ -943,6 +959,29 @@ async function readyRestore(t, id) {
 test("终验 恢复记录当前管理会话，拒绝冒名和跨账号重放，同一预览只发送一次", async t => {
   const { ctx, rt, store, actions, request, body, execute } = await readyRestore(t, 22);
   const events = traceTransport(t, ctx.station.baseUrl, null, null);
+  await t.test("真实预览、恢复和结案路由拒绝缺失、空白或不匹配的会话和管理员账号", async t => {
+    const { auth } = rt.store;
+    t.after(() => { rt.store.data.auth = auth; });
+    const operations = [
+      ["preview", { action: "restore", channelIds: [22] }],
+      ["execute", body],
+      ["execute", { action: "resolve", actionId: randomUUID(), channelId: 22, confirmed: true, observedStatus: 2, disposition: "维持停用" }],
+    ];
+    for (const [op, data] of operations) {
+      assert.equal((await request(op, null, data, 401, "")).code, "UNAUTHORIZED");
+    }
+    for (const [username, u] of [
+      ["admin", undefined], ["admin", ""], ["admin", "  "], ["admin", " admin "], ["admin", "other"],
+      [undefined, "admin"], ["", "admin"], ["  ", "admin"], [" admin ", "admin"], ["  ", "  "], [42, 42],
+    ]) {
+      rt.store.data.auth = { ...auth, username };
+      const token = rt.sessions.issue(u, rt.sessions.sessionVersion(rt.store.auth));
+      for (const [op, data] of operations) {
+        assert.equal((await request(op, null, data, 403, token)).code, "PERMISSION_DENIED");
+      }
+    }
+    assert.equal(events.length, 0);
+  });
   await request("execute", null, { previewHash: body.previewHash, confirmed: true }, 400);
   for (const bad of [{ intentVerified: false }, { windowVerified: false }, { sessionActor: randomUUID() }]) {
     await request("execute", null, { ...body, ...bad }, 400);
@@ -955,6 +994,21 @@ test("终验 恢复记录当前管理会话，拒绝冒名和跨账号重放，�
   assert.ok(item.intentVerified && item.windowVerified);
   await assert.rejects(actions.execute(ctx, body.previewHash, randomUUID(), body), { code: "ACTION_PREVIEW_STALE" });
   assert.deepEqual(await execute(), { action, catalogueRefreshed: false });
+  await t.test("隔离 MySQL 的旧结案记录在列表、单查和重放回执中只返回四个字段", async t => {
+    const resolution = { sessionActor: action.actor, observedStatus: 1, disposition: "核实已启用", resolvedAtMs: Date.now() };
+    const legacy = { ...resolution, dutyOperator: "历史值班人", extra: "旧字段" };
+    const update = (status, items) => rt.pool.query("UPDATE channel_health_actions SET status = ?, items_json = ? WHERE id = ?",
+      [status, JSON.stringify(items), action.id]);
+    await update("resolved", [{ ...item, state: "resolved", resolution: legacy }]);
+    t.after(() => update(action.status, [item]));
+    assert.deepEqual((await store.getAction(ctx.sourceId, action.id)).items[0].resolution, legacy);
+    const list = await request("list", null, {});
+    const single = await request("list", null, { actionId: action.id });
+    const replay = await execute();
+    for (const row of [list.items.find(row => row.id === action.id), single.action, replay.action]) {
+      assert.deepEqual(row.items[0].resolution, resolution);
+    }
+  });
   const posts = events.filter(e => e.method === "POST" && e.path === "/api/channel/22/status");
   assert.equal(posts.length, 1);
   assert.equal((await actions.read(ctx, 22)).status, 1);
@@ -1395,7 +1449,7 @@ test("F6/F9 从真实启用渠道触发耗尽停用、营业中断、专测和�
   let disarm;
   t.after(() => disarm?.());
   const pool = isolatedDatabase(t);
-  const { rt, request } = await consoleClient(pool, routes);
+  const { rt, request } = await consoleClient(t, pool, routes);
   const own = rt.store.get(stationId), supplier = rt.store.get(grant.upstreamStationId);
   const approvedSupplier = await readInput("BALANCE_TEST_SUPPLIER");
   assert.ok(own?.isOwn && own.baseUrl === baseUrl && own.keyAgentUrl === process.env.BALANCE_TEST_AGENT_URL
