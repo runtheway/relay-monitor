@@ -972,7 +972,7 @@ test("终验 恢复记录当前管理会话，拒绝冒名和跨账号重放，�
     }
     for (const [username, u] of [
       ["admin", undefined], ["admin", ""], ["admin", "  "], ["admin", " admin "], ["admin", "other"],
-      [undefined, "admin"], ["", "admin"], ["  ", "admin"], [" admin ", "admin"], ["  ", "  "], [42, 42],
+      [undefined, "admin"], ["", "admin"], ["  ", "admin"], [" admin ", "admin"], [" admin ", " admin "], ["  ", "  "], [42, 42],
     ]) {
       rt.store.data.auth = { ...auth, username };
       const token = rt.sessions.issue(u, rt.sessions.sessionVersion(rt.store.auth));

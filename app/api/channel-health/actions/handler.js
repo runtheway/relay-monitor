@@ -9,6 +9,7 @@ const stationIdPattern = /^[A-Za-z0-9_-]{1,32}$/;
 const incidentPattern = /^failing:(?:upstream|key):[a-f0-9]{32}$/;
 const channelId = (value) => Number.isInteger(value) && value > 0 && value <= 2147483647;
 const isActionId = (value) => typeof value === "string" && CHANNEL_HEALTH_ACTION_ID.test(value);
+const validUsername = (value) => typeof value === "string" && value.length > 0 && value === value.trim();
 const invalid = () => Response.json({ error: "渠道操作请求无效", code: "INVALID_REQUEST" }, { status: 400 });
 const notFound = () => Response.json({ error: "找不到这个站点或渠道操作", code: "NOT_FOUND" }, { status: 404 });
 
@@ -44,7 +45,8 @@ export async function handleChannelHealthActions(request, rt, operation, actor) 
   const { station, conflict } = selectOwnStation(rt);
   if (conflict) return Response.json(conflict, { status: 409 });
   if (station?.id !== stationId) return notFound();
-  if (typeof actor !== "string" || !actor.trim() || actor !== rt.store.auth?.username) {
+  const configured = rt.store.auth?.username;
+  if (!validUsername(actor) || !validUsername(configured) || actor !== configured) {
     return actionFailure({ code: "PERMISSION_DENIED", status: 403 });
   }
   const ctx = service.context(stationId);
