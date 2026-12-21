@@ -336,7 +336,7 @@ export function ChannelHealthActionsDrawer({
                             {COPY.actions.historyResolutionTitle}
                           </div>
                           <div className="jy-ch-sub" style={{ maxWidth: "100%", whiteSpace: "normal" }}>
-                            {COPY.actions.historyResolutionDuty}：{item.resolution.dutyOperator} · {COPY.actions.historyResolutionActor}：{item.resolution.sessionActor} · {COPY.actions.historyResolutionStatus}：{statusShort(item.resolution.observedStatus)} · {COPY.actions.historyResolutionAt}：{formatZonedDateTime(item.resolution.resolvedAtMs, tz)}
+                            {COPY.actions.historyResolutionActor}：{item.resolution.sessionActor} · {COPY.actions.historyResolutionStatus}：{statusShort(item.resolution.observedStatus)} · {COPY.actions.historyResolutionAt}：{formatZonedDateTime(item.resolution.resolvedAtMs, tz)}
                           </div>
                           <div style={{ marginTop: 2, color: "var(--jy-ink-2)", wordBreak: "break-word" }}>
                             {COPY.actions.historyResolutionDisposition}：{item.resolution.disposition}

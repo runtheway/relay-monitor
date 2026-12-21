@@ -180,7 +180,6 @@ export type ChannelActionRetest = {
 };
 
 export type ChannelActionResolution = {
-  dutyOperator: string;
   sessionActor: string;
   observedStatus: number;
   disposition: string;

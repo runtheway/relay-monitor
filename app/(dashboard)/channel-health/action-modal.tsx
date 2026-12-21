@@ -86,7 +86,6 @@ export function ChannelHealthActionModal({
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [confirmed, setConfirmed] = useState(false);
-  const [dutyOperator, setDutyOperator] = useState("");
   const [intentVerified, setIntentVerified] = useState(false);
   const [windowVerified, setWindowVerified] = useState(false);
   const [resolveObservedStatus, setResolveObservedStatus] = useState<number | null>(null);
@@ -153,7 +152,6 @@ export function ChannelHealthActionModal({
     setExecError(null);
     setResult(null);
     setConfirmed(false);
-    setDutyOperator("");
     setIntentVerified(false);
     setWindowVerified(false);
     setResolveDisposition("");
@@ -288,7 +286,6 @@ export function ChannelHealthActionModal({
           channelId: request.channelId,
           observedStatus: resolveObservedStatus,
           disposition: trimmedDisposition,
-          dutyOperator: trimmedDuty,
           confirmed: true,
         },
       })) as ChannelActionResolveResponse;
@@ -310,7 +307,7 @@ export function ChannelHealthActionModal({
       return;
     }
     if (!preview?.previewHash || !confirmed || busy) return;
-    if (mode === "restore" && (!dutyOperator.trim() || !intentVerified || !windowVerified)) return;
+    if (mode === "restore" && (!intentVerified || !windowVerified)) return;
     setExecuting(true);
     setExecError(null);
     try {
@@ -320,7 +317,6 @@ export function ChannelHealthActionModal({
               ownStationId,
               previewHash: preview.previewHash,
               confirmed: true,
-              dutyOperator: dutyOperator.trim(),
               intentVerified: true,
               windowVerified: true,
             }
@@ -414,13 +410,11 @@ export function ChannelHealthActionModal({
 
   const restoreItem = mode === "restore" ? preview?.items?.[0] ?? null : null;
   const effectiveBlockedCode = preview?.blockedCode || restoreItem?.blockedCode || null;
-  const trimmedDuty = dutyOperator.trim();
   const trimmedDisposition = resolveDisposition.trim();
   const canExecute =
     mode === "resolve"
       ? Boolean(
           isValidObservedStatus(resolveObservedStatus) &&
-            trimmedDuty.length > 0 &&
             trimmedDisposition && [...trimmedDisposition].length <= DISPOSITION_MAX &&
             confirmed &&
             !busy &&
@@ -430,7 +424,6 @@ export function ChannelHealthActionModal({
         ? Boolean(
             preview?.previewHash &&
               !effectiveBlockedCode &&
-              trimmedDuty.length > 0 &&
               intentVerified &&
               windowVerified &&
               confirmed &&
@@ -494,7 +487,7 @@ export function ChannelHealthActionModal({
                 </div>
                 {item.resolution && (
                   <div style={{ fontSize: 12, color: "var(--jy-ink-2)", paddingTop: 4, borderTop: "1px dashed var(--jy-rule-soft)" }}>
-                    {COPY.actions.historyResolutionDuty}：{item.resolution.dutyOperator} · {COPY.actions.historyResolutionStatus}：{statusText(item.resolution.observedStatus)} · {COPY.actions.historyResolutionAt}：{formatZonedDateTime(item.resolution.resolvedAtMs, tz)} · {item.resolution.disposition}
+                    {COPY.actions.historyResolutionActor}：{item.resolution.sessionActor} · {COPY.actions.historyResolutionStatus}：{statusText(item.resolution.observedStatus)} · {COPY.actions.historyResolutionAt}：{formatZonedDateTime(item.resolution.resolvedAtMs, tz)} · {item.resolution.disposition}
                   </div>
                 )}
               </div>
@@ -606,16 +599,6 @@ export function ChannelHealthActionModal({
               options={observedStatusOptions}
               disabled={busy}
               onChange={(val) => setResolveObservedStatus(val)}
-            />
-          </div>
-          <div>
-            <label className="jy-ch-field-label">{COPY.actions.resolveDutyLabel}</label>
-            <Input
-              value={dutyOperator}
-              maxLength={120}
-              disabled={busy}
-              placeholder={COPY.actions.resolveDutyPlaceholder}
-              onChange={(e) => setDutyOperator(e.target.value)}
             />
           </div>
           <div>
@@ -819,16 +802,6 @@ export function ChannelHealthActionModal({
               </div>
               {mode === "restore" && (
                 <>
-                  <div>
-                    <label className="jy-ch-field-label">{COPY.actions.restoreDutyLabel}</label>
-                    <Input
-                      value={dutyOperator}
-                      maxLength={120}
-                      disabled={busy}
-                      placeholder={COPY.actions.restoreDutyPlaceholder}
-                      onChange={(e) => setDutyOperator(e.target.value)}
-                    />
-                  </div>
                   <Checkbox checked={intentVerified} disabled={busy} onChange={(e) => setIntentVerified(e.target.checked)}>
                     {COPY.actions.restoreIntentCheck}
                   </Checkbox>
