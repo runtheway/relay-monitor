@@ -101,6 +101,25 @@ test("核对最新余额只发一次单用户请求，返回余额和读取时�
   assert.equal(rt._userOpsStore.calls.addBalancePoints, 0, "手动查余额不改告警快照");
 });
 
+test("核对最新余额后会同步更新内存目录余额并清理页面缓存", async (t) => {
+  const rt = fresh();
+  rt._userOpsDirectory = {
+    stationId: own.id,
+    at: 1000,
+    users: [{ id: 7, username: "alice", role: 1, status: 1, quotaUsd: 1.5 }],
+  };
+  rt._userOpsPageCache = { key: "cached", payload: {} };
+  t.mock.method(globalThis, "fetch", async (input) => new URL(input).pathname === "/api/status"
+    ? Response.json({ data: { quota_per_unit: 500000 } })
+    : Response.json({ success: true, data: { id: 7, role: 1, quota: 2500000 } }));
+  const response = await balance(request("/api/users/7/balance"), rt, { id: "7" });
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.equal(data.balanceUsd, 5);
+  assert.equal(rt._userOpsDirectory.users[0].quotaUsd, 5);
+  assert.equal(rt._userOpsPageCache, null);
+});
+
 test("关闭采集后仍可读本地数据，首次同步和最新余额都不发请求", async (t) => {
   const rt = fresh();
   rt.store.settings.userOpsEnabled = false;

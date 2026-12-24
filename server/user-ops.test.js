@@ -1121,9 +1121,9 @@ test("整页：分组和累计消费来自用户列表；第一次花钱在近 7
   assert.deepEqual([row("fresh").isNew, row("fresh").status, row("comeback").isNew, row("big1").isNew], [true, "new", false, false]);
   assert.deepEqual([page.summary.weekNewUsers, page.summary.newUsers30], [1, 1], "只有 fresh：crowd 里的其他人一开始就在花（第一次花钱在 90 天前）");
   assert.deepEqual(page.trend.filter((day) => day.newUsers > 0).map((day) => day.newTop.map((item) => item.username)), [["fresh"]]);
-  // 分组：筛选的下拉列表是所有用户的分组
+  // 分组：筛选的下拉列表按近 7 天消费从高到低排
   const response = usersResponse(page, new URLSearchParams("scope=all"));
-  assert.deepEqual(response.list.groups, ["default", "enterprise", "vip"]);
+  assert.deepEqual(response.list.groups, ["default", "vip", "enterprise"]);
   assert.equal(response.users, undefined);
 });
 
@@ -1137,7 +1137,8 @@ test("整页：用户表在服务端筛选、分页——范围、重点、状�
   assert.deepEqual([first.rows.length, first.total, first.pages, first.pageSize], [50, 83, 2, 50], "默认范围：近 30 天有消费的（crowd 里 13 位在花钱的 + 70 位），不含 quiet、idle 这类没消费的");
   assert.equal(first.counts.scope.all, 85);
   assert.equal(ask("scope=all").total, 85);
-  assert.ok(first.rows.every((row, i) => i === 0 || first.rows[i - 1].balanceUsd <= row.balanceUsd), "默认按余额从低到高");
+  assert.ok(first.rows.every((row, i) => i === 0 || first.rows[i - 1].today >= row.today), "默认按今天消费从高到低");
+  assert.ok(ask("sort=balance&dir=asc").rows.every((row, i, arr) => i === 0 || arr[i - 1].balanceUsd <= row.balanceUsd), "余额排序仍可手动选择");
   assert.deepEqual(ask("sort=week&dir=desc").rows.map((row) => row.username).slice(0, 2), ["big1", "big2"], "消费排序仍可手动选择");
   const second = ask("page=2");
   assert.equal(second.rows.length, 33);

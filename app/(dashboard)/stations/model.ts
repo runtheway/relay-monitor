@@ -96,6 +96,7 @@ export type StationView = {
   checkedAt: string | null;
   // 折人民币用的汇率，没设置时是 1（§7）
   rate: number | null;
+  rateSource: string;
   // 排序用的可用天数；null 表示算不出，排在最后
   sortDays: number | null;
   runway: RunwayView;
@@ -122,7 +123,8 @@ export function buildStationView(
   const { settings, rules, tz, check, attention, now } = ctx;
   const archived = !!s.archivedAt;
   const fixed = s.type === "fixed";
-  const base = { s, id: String(s.id), archived, fixed, host: hostOf(s.baseUrl), rate: rateSnapshotOf(s).cnyPerUsd, attention };
+  const rateInfo = rateSnapshotOf(s);
+  const base = { s, id: String(s.id), archived, fixed, host: hostOf(s.baseUrl), rate: rateInfo.cnyPerUsd, rateSource: rateInfo.source, attention };
   const archivedRow = {
     level: "muted" as Level,
     statusLabel: COPY.archived,

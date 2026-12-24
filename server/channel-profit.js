@@ -165,24 +165,60 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
     const catalogue = onboarding()?.getSourceCatalogue?.();
     if (catalogue?.ownSource?.stationId !== ownStationId || catalogue.stale) return { ok: false, code: "CHANNEL_CATALOGUE_STALE" };
     const { rules, ruleOf } = await channelRules(ownStationId);
+    const [allRules, optouts, cachedIdentified] = await Promise.all([
+      reconciliation().listRules({ includeArchived: true }).catch(() => rules),
+      reconciliation().listChannelOptouts?.(ownStationId).catch(() => []) ?? Promise.resolve([]),
+      keyAgentConfigOf(ownStationOf(ownStationId)) ? identify(rt, ownStationOf(ownStationId), { cacheOnly: true }).catch(() => null) : Promise.resolve(null),
+    ]);
+    const optedOutSet = new Set((optouts || []).map((row) => Number(row.channelId)));
+    const stoppedRotationOf = new Map();
+    for (const rule of allRules || []) {
+      if (!rule.archivedAt || rule.rotationEndMs != null || rule.ownStationId !== ownStationId || rule.keyIssue?.code !== "KEY_ROTATION_TIME_REQUIRED") continue;
+      for (const ch of rule.channels || []) {
+        const cid = Number(ch.channelId);
+        if (!ruleOf.has(cid) && !stoppedRotationOf.has(cid)) {
+          stoppedRotationOf.set(cid, { ruleId: rule.id, upstreamStationId: rule.upstreamStationId, tokenName: rule.tokenName ?? null });
+        }
+      }
+    }
+    const identifiedById = new Map((cachedIdentified?.ok && Array.isArray(cachedIdentified.channels) ? cachedIdentified.channels : []).map((entry) => [Number(entry.channelId), entry]));
     const upstreams = rt.store.list({ includeUnmonitored: true }).filter((station) => !station.isOwn && !station.archivedAt && BILLING_TYPES.has(station.type));
+    const upstreamNameOf = new Map(upstreams.map((station) => [station.id, station.name]));
     // 抽屉要的：每个渠道绑在哪个上游、哪把 Key（名、分组）、从哪天绑的；还没绑的渠道带它自己的地址和地址对得上的上游。
     // Key 和当前倍率共用现有的 5 分钟目录缓存；顶部手动刷新时才跳过缓存，每个上游只读一次。
     const tokensOf = new Map();
     await Promise.all([...new Set(rules.map((rule) => rule.upstreamStationId))].map(async (id) => tokensOf.set(id, await reconciliation().upstreamTokens(id, { force }))));
     const channels = catalogue.channels.filter((channel) => !channel.missing).map((channel) => {
-      const rule = ruleOf.get(Number(channel.id));
+      const channelId = Number(channel.id);
+      const rule = ruleOf.get(channelId);
       const start = rule ? reconciliationAccountingStart(rule) : null;
       const token = tokensOf.get(rule?.upstreamStationId)?.find((token) => Number(token.id) === Number(rule?.tokenId));
       const issue = rule?.keyIssue;
-      const rotation = issue?.code === "KEY_ROTATION_TIME_REQUIRED" && Number(issue.channelId) === Number(channel.id)
+      const rotation = issue?.code === "KEY_ROTATION_TIME_REQUIRED" && Number(issue.channelId) === channelId
         ? { upstreamStationId: issue.upstreamStationId, tokenId: issue.tokenId, lastConfirmedAtMs: issue.lastConfirmedAtMs ?? null, observedByMs: issue.observedByMs ?? null, ...(issue.multipleChanges ? { multipleChanges: true } : {}) } : null;
-      return { channelId: Number(channel.id), name: channel.name, address: hostOf(channel.baseUrl), enabled: Number(channel.status) === 1, ruleId: rule?.id ?? null, upstreamStationId: rule?.upstreamStationId ?? null,
+      const stoppedRotation = !rule ? stoppedRotationOf.get(channelId) ?? null : null;
+      const entry = identifiedById.get(channelId);
+      let identified = null;
+      if (entry) {
+        if (entry.keyless) identified = { state: "keyless" };
+        else if ((entry.slots || []).length > 1) identified = { state: "multi_key" };
+        else if (entry.slots?.[0]) {
+          const slot = entry.slots[0];
+          const match = slot.state === "identified" && slot.matches?.length === 1 ? slot.matches[0] : null;
+          identified = match
+            ? { state: "identified", upstreamStationId: match.stationId, upstreamName: upstreamNameOf.get(match.stationId) || null, tokenId: Number(match.tokenId), tokenName: match.tokenName ?? null }
+            : { state: slot.state };
+        }
+      }
+      return { channelId, name: channel.name, address: hostOf(channel.baseUrl), enabled: Number(channel.status) === 1, ruleId: rule?.id ?? null, upstreamStationId: rule?.upstreamStationId ?? null,
         ...(rotation && { rotation }),
+        ...(stoppedRotation && { stoppedRotation }),
+        ...(identified && { identified }),
+        ...(optedOutSet.has(channelId) && { optedOut: true }),
         tokenId: rule?.tokenId ?? null, tokenName: rule?.tokenName ?? null,
         tokenGroup: token?.group || null, tokenRatio: token?.currentRatio ?? null, tokenRatioReadAt: token?.ratioReadAt ?? null,
         sinceDay: start != null ? dayKeyInTz(start, rule.timezone) : null,
-        suggestedUpstreamId: rule ? null : matchCostStations(upstreams, channel.baseUrl)[0]?.id ?? null };
+        suggestedUpstreamId: rule ? null : ((identified?.state === "identified" && identified.upstreamStationId) || matchCostStations(upstreams, channel.baseUrl)[0]?.id || null) };
     });
     return { ok: true, channels, upstreams: upstreams.map((station) => ({ id: station.id, name: station.name })) };
   }

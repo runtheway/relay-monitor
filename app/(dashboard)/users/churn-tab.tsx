@@ -137,7 +137,7 @@ export function ChurnTab({
           </label>
           {!users.paused && <Button size="small" loading={modelsLoading} onClick={onReadModels}>{C.readModels}</Button>}
         </div>
-        {returnedOnly && <p className="jy-caption jy-churn-note">{C.returnedNote}</p>}
+        {returnedOnly ? <p className="jy-caption jy-churn-note">{C.returnedNote}</p> : <p className="jy-caption jy-churn-note">{C.scopeNote}</p>}
         {phone ? (
           rows.length ? (
             <ul className="jy-users-cards">

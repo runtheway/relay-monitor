@@ -1445,7 +1445,11 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       };
       const withLocks = (write) => withSourceLock(null, () => rt.store.withStationLocks
         ? rt.store.withStationLocks([...versions.keys()], write) : write());
-      identified ||= await identifyKeyBindings(rt, own, { fresh: true, requiredChannelIds: [Number(channelId)] });
+      identified ||= await identifyKeyBindings(rt, own, {
+        fresh: true,
+        requiredChannelIds: [Number(channelId)],
+        ...(upstreamStationId ? { explicitUpstreamIds: { [Number(channelId)]: upstreamStationId } } : {}),
+      });
       if (!identified.ok || identified.stale || !identified.channels) {
         const code = !identified.ok && identified.code ? identified.code : "KEY_AGENT_UNAVAILABLE";
         throw codedError(code, errorText({ code }));

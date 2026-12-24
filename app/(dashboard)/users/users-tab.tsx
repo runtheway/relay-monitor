@@ -20,7 +20,7 @@ import type { ListQuery, Only, Scope, SortKey, UsersPage, UsersRow } from "./use
 export function BigTag({ tip, plain }: { tip: string; plain?: boolean }) {
   if (plain) return <span className="jy-users-big" title={tip}>{COPY.big}</span>;
   return (
-    <Tooltip title={tip} trigger={["hover", "focus", "click"]} overlayClassName="jy-users-big-tip">
+    <Tooltip title={tip} trigger={["hover", "focus", "click"]} classNames={{ root: "jy-users-big-tip" }}>
       <span className="jy-users-big" tabIndex={0} aria-label={tip} onClick={(event) => event.stopPropagation()}>{COPY.big}</span>
     </Tooltip>
   );

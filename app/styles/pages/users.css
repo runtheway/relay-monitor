@@ -58,7 +58,10 @@
   background: var(--jy-sheet); color: var(--jy-ink-2); font-size: 11px; line-height: 16px; font-weight: 400; white-space: nowrap;
 }
 .jy-users-filters { display: flex; align-items: center; gap: 10px 12px; flex-wrap: wrap; padding: 0 20px 16px; }
+.jy-users-filters .jy-seg { max-width: 100%; overflow-x: auto; }
 .jy-users-filters-rule { width: 1px; height: 20px; background: var(--jy-rule); }
+.jy-users-group { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--jy-ink-2); }
+.jy-users-group .ant-select { min-width: 148px; }
 .jy-users-bigcheck { display: inline-flex; align-items: center; gap: 8px; min-height: 28px; cursor: pointer; font-size: 13px; color: var(--jy-ink); }
 .jy-users-bigcheck input { width: 16px; height: 16px; margin: 0; accent-color: var(--jy-cobalt); cursor: pointer; }
 .jy-users-extra { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }

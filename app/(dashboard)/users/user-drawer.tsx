@@ -3,6 +3,7 @@
 // 从上到下：标题和状态、四个数、近 30 天每天的消费、今天每小时、按模型分、余额变化和充值。
 // 概览那句话里点用户名、用户页签里点一行，打开的是同一个抽屉；数据来自 /api/users/[id]（页面刷新时跟着再读一次）。
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { App, Button, Drawer, Grid } from "antd";
 import { api } from "../../../lib/client";
 import { describeError, failureSentence } from "../../../lib/error-copy";
@@ -18,7 +19,7 @@ import type { BigUsersResponse, UserDetail, UsersPage, UsersRow } from "./users-
 
 const HOUR_MS = 3600000;
 
-export function UserDrawer({ id, page, onClose, onBigChanged, onManageBig }: { id: number | null; page: UsersPage; onClose: () => void; onBigChanged?: () => void; onManageBig?: () => void }) {
+export function UserDrawer({ id, page, onClose, onBigChanged, onBalanceUpdated, onManageBig }: { id: number | null; page: UsersPage; onClose: () => void; onBigChanged?: () => void; onBalanceUpdated?: () => void; onManageBig?: () => void }) {
   const { message } = App.useApp();
   const open = id != null;
   const screens = Grid.useBreakpoint();
@@ -196,7 +197,7 @@ export function UserDrawer({ id, page, onClose, onBigChanged, onManageBig }: { i
         <>
           {row && (
             <dl className="jy-users-drawer-meta">
-              <div><dt>{COPY.drawer.group}</dt><dd>{row.group || EMPTY}</dd></div>
+              <div><dt>{COPY.drawer.group}</dt><dd>{row.group ? <>{row.group} <Link className="jy-link" href={`/pricing?view=customer&userGroup=${encodeURIComponent(row.group)}`}>{COPY.drawer.viewPricing}</Link></> : EMPTY}</dd></div>
               <div><dt>{COPY.drawer.created}</dt><dd>{row.createdAtMs != null ? formatZonedDate(row.createdAtMs, tz, page.asOf) : EMPTY}</dd></div>
               <div><dt>{COPY.drawer.used}</dt><dd>{m(row.usedUsd)}</dd></div>
             </dl>
@@ -204,7 +205,7 @@ export function UserDrawer({ id, page, onClose, onBigChanged, onManageBig }: { i
           <dl className="jy-kpis jy-users-drawer-kpis">
             <div><dt>{COPY.drawer.kpiWeek}</dt><dd className="jy-kpi-figure">{row && page.ready.week ? m(row.week) : EMPTY}</dd></div>
             <div><dt>{COPY.drawer.kpiVs}</dt><dd className="jy-kpi-figure">{row && page.ready.compare ? deltaText(row.closedWeek, row.prevWeek) : EMPTY}</dd></div>
-            <UserBalance key={`${page.ownStationId}:${id}`} id={id} page={page} cached={row?.balanceUsd} />
+            <UserBalance key={`${page.ownStationId}:${id}`} id={id} page={page} cached={row?.balanceUsd} onUpdated={onBalanceUpdated} />
             <div><dt>{COPY.drawer.kpiDays}</dt><dd className="jy-kpi-figure">{row && page.ready.balance ? runwayText(row) : EMPTY}</dd></div>
           </dl>
         </>
@@ -214,7 +215,7 @@ export function UserDrawer({ id, page, onClose, onBigChanged, onManageBig }: { i
   );
 }
 
-function UserBalance({ id, page, cached }: { id: number; page: UsersPage; cached: number | null | undefined }) {
+function UserBalance({ id, page, cached, onUpdated }: { id: number; page: UsersPage; cached: number | null | undefined; onUpdated?: () => void }) {
   const [latest, setLatest] = useState<{ balanceUsd: number; readMs: number } | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
@@ -226,6 +227,7 @@ function UserBalance({ id, page, cached }: { id: number; page: UsersPage; cached
     setError(null);
     try {
       setLatest(await api(`/api/users/${id}/balance`, { method: "POST" }));
+      onUpdated?.();
     } catch (failure) {
       setError(failure);
     } finally {

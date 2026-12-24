@@ -149,11 +149,12 @@ export default function UsersPageRoute() {
     finally { if (mine === latestGroups.current) setGroupsLoading(false); }
   }, [groupsQs, groupListQs]);
   const groupsOn = tab === "groups" && !!page && !page.starting;
+  const groupsPage = groupsKey === groupListQs ? groups : null;
+  const groupsPollMs = Math.max(30_000, groups?.intervalMs ?? page?.refreshIntervalMs ?? 60_000);
   useEffect(() => {
     if (!groupsOn) return;
-    void loadGroups(); return visibleInterval(() => void loadGroups(), pollMs);
-  }, [groupsOn, loadGroups, pollMs]);
-  const groupsPage = groupsKey === groupListQs ? groups : null;
+    void loadGroups(); return visibleInterval(() => void loadGroups(), groupsPollMs);
+  }, [groupsOn, loadGroups, groupsPollMs]);
   const groupRangeKey = `${groupPreset}|${groupStart}|${groupEnd}`;
   const onGroupQuery = (patch: Partial<GroupQuery>) => {
     if (patch.q != null) setGroupSearch(patch.q);
@@ -188,7 +189,7 @@ export default function UsersPageRoute() {
     const next = { ...urlQuery, ...patch };
     if (patch.big === true && !("scope" in patch)) next.scope = "all";
     else if (patch.big === false && !("scope" in patch) && !params.get("scope")) next.scope = "active30";
-    const defaultSort = next.sort === "balance" && next.dir === "asc";
+    const defaultSort = next.sort === "today" && next.dir === "desc";
     const scopeParam = next.big ? (next.scope === "active30" ? "active30" : null) : (next.scope === "all" ? "all" : null);
     setParams({
       scope: scopeParam,
@@ -210,7 +211,7 @@ export default function UsersPageRoute() {
     if (groupsOn) void loadGroups();
   }, [load, churnOn, loadChurn, groupsOn, loadGroups]);
   // 抽屉在打开前就要有 page：没有数据时不会走到这里
-  const drawer = page && tab !== "groups" ? <UserDrawer id={userId} page={page} onClose={closeUser} onBigChanged={onBigSaved} onManageBig={openManageBig} /> : null;
+  const drawer = page && tab !== "groups" ? <UserDrawer id={userId} page={page} onClose={closeUser} onBigChanged={onBigSaved} onBalanceUpdated={onBigSaved} onManageBig={openManageBig} /> : null;
 
   // 补数据那一行：补数据没完写进度，补完了余额还没记满 24 小时写余额那一句；两件事都好了自己消失
   const progress = tab !== "groups" && page && !page.starting && !page.basicOnly && !page.paused ? backfillLine(page, tab === "overview") || balanceWarmLine(page) : null;
@@ -259,6 +260,7 @@ export default function UsersPageRoute() {
           {page.todaySyncedMs != null && <span>{COPY.consumptionReadAt(formatZonedTime(page.todaySyncedMs, page.tz))}</span>}
         </p>}
         {tab !== "churn" && !page.basicOnly && <p className="jy-users-progress">{COPY.consumptionWindow}</p>}
+        {page.rateSource === "default" && <p className="jy-users-progress">{COPY.defaultRateNote}</p>}
       </div>}
       {!!page.syncErrors?.length && <p className="jy-users-progress" role="alert">{COPY.syncPartial}</p>}
       {page.paused && <p className="jy-users-progress" role="status">{COPY.syncPaused}{enableSync}</p>}

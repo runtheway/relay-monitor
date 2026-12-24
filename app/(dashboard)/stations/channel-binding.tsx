@@ -16,6 +16,9 @@ export type ChannelOption = {
   channelId: number; name: string; address: string; enabled: boolean; ruleId: string | null; upstreamStationId: string | null; tokenId: number | null; tokenName: string | null;
   tokenGroup: string | null; sinceDay: string | null; suggestedUpstreamId: string | null;
   tokenRatio?: number | null; tokenRatioReadAt?: number | null;
+  optedOut?: boolean;
+  identified?: { state: string; upstreamStationId?: string; upstreamName?: string | null; tokenId?: number; tokenName?: string | null } | null;
+  stoppedRotation?: { ruleId: string; upstreamStationId: string; tokenName: string | null } | null;
   rotation?: { upstreamStationId: string; tokenId: number; lastConfirmedAtMs: number | null; observedByMs: number | null; multipleChanges?: boolean };
 };
 export type ChannelOptions = { ok: true; channels: ChannelOption[]; upstreams: { id: string; name: string }[] } | { ok: false; code: string };
@@ -49,7 +52,7 @@ export function ChannelsDrawer({ upstream, channels, purchaseRate, tz, onClose, 
   upstream: Upstream | null; channels: ChannelOption[]; purchaseRate: number | null; tz: string; onClose: () => void; onBind: () => void; onUnbind: (channel: ChannelOption) => void; onSwap: (channel: ChannelOption) => void;
 }) {
   const screens = Grid.useBreakpoint();
-  const mine = useMemo(() => channels.filter((item) => item.upstreamStationId === upstream?.id).sort((a, b) => String(a.sinceDay).localeCompare(String(b.sinceDay)) || a.channelId - b.channelId), [channels, upstream]);
+  const mine = useMemo(() => channels.filter((item) => item.upstreamStationId === upstream?.id).sort((a, b) => Number(!!b.rotation) - Number(!!a.rotation) || String(a.sinceDay).localeCompare(String(b.sinceDay)) || a.channelId - b.channelId), [channels, upstream]);
   useDrawerEscape(!!upstream, onClose);
   const C = CHANNEL_BINDING;
   return <Drawer
@@ -61,12 +64,12 @@ export function ChannelsDrawer({ upstream, channels, purchaseRate, tz, onClose, 
       // 手机：一个渠道一张卡片（名字和 Key 一行，绑定日期和「换 Key」「解绑」一行）；电脑上还是表
       <ul className="jy-channels-cards">
         {mine.map((channel) => <li key={channel.channelId}>
-          <div className="jy-channels-cards__top"><strong>{channel.name}</strong><span className="jy-caption">{channel.tokenName ? C.keyOf(channel.tokenName, channel.tokenGroup) : ""}</span></div>
+          <div className="jy-channels-cards__top"><strong>{channel.name}</strong>{channel.rotation ? <em className="jy-tag jy-tag--warn">{C.pendingRotationTag}</em> : null}<span className="jy-caption">{channel.tokenName ? C.keyOf(channel.tokenName, channel.tokenGroup) : ""}</span></div>
           <KeyRatio channel={channel} purchaseRate={purchaseRate} tz={tz} />
           <div className="jy-channels-cards__bottom">
             <span className="jy-caption">{channel.sinceDay ? `${C.cols.since} ${formatDayKey(channel.sinceDay, tz)}` : ""}</span>
             <span className="jy-channels-cards__actions">
-              <Button type="link" size="small" aria-label={`${C.swap} ${channel.name}`} onClick={() => onSwap(channel)}>{C.swap}</Button>
+              <Button type="link" size="small" aria-label={`${channel.rotation ? C.confirmSwap : C.swap} ${channel.name}`} onClick={() => onSwap(channel)}>{channel.rotation ? C.confirmSwap : C.swap}</Button>
               <Button type="link" size="small" aria-label={`${C.unbind} ${channel.name}`} onClick={() => onUnbind(channel)}>{C.unbind}</Button>
             </span>
           </div>
@@ -78,11 +81,11 @@ export function ChannelsDrawer({ upstream, channels, purchaseRate, tz, onClose, 
           <thead><tr><th scope="col">{C.cols.channel}</th><th scope="col">{C.cols.key}</th><th scope="col">{C.cols.since}</th><th scope="col" className="r">{C.cols.actions}</th></tr></thead>
           <tbody>
             {mine.map((channel) => <tr key={channel.channelId}>
-              <td>{channel.name}</td>
+              <td><span>{channel.name}</span>{channel.rotation ? <> <em className="jy-tag jy-tag--warn">{C.pendingRotationTag}</em></> : null}</td>
               <td><span>{channel.tokenName ? C.keyOf(channel.tokenName, channel.tokenGroup) : ""}</span><KeyRatio channel={channel} purchaseRate={purchaseRate} tz={tz} /></td>
               <td>{channel.sinceDay ? formatDayKey(channel.sinceDay, tz) : ""}</td>
               <td className="r">
-                <Button type="link" size="small" aria-label={`${C.swap} ${channel.name}`} onClick={() => onSwap(channel)}>{C.swap}</Button>
+                <Button type="link" size="small" aria-label={`${channel.rotation ? C.confirmSwap : C.swap} ${channel.name}`} onClick={() => onSwap(channel)}>{channel.rotation ? C.confirmSwap : C.swap}</Button>
                 <Button type="link" size="small" aria-label={`${C.unbind} ${channel.name}`} onClick={() => onUnbind(channel)}>{C.unbind}</Button>
               </td>
             </tr>)}
@@ -149,13 +152,19 @@ export function BindChannelModal({ upstream, ownStationId, options, onClose, onD
   const [keys, setKeys] = useState<KeyOptions | null>(null);
   const [failed, setFailed] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [releasing, setReleasing] = useState(false);
   const M = CHANNEL_BINDING.bindModal;
   const choices = useMemo(() => (upstream ? channelChoices(channels, upstream.id, { query, showDisabled }) : null), [channels, upstream, query, showDisabled]);
 
   useEffect(() => { // 每次打开：只有一个启用的渠道对得上才替用户选好
     if (!upstream) return;
-    setChannelId(defaultChannelId(channels, upstream.id)); setQuery(""); setShowDisabled(false); setTokenId(null); setKeys(null); setFailed(false); setSaving(false);
+    setChannelId(defaultChannelId(channels, upstream.id)); setQuery(""); setShowDisabled(false); setTokenId(null); setKeys(null); setFailed(false); setSaving(false); setReleasing(false);
   }, [upstream?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { // 打开弹窗后渠道目录才到达时补做一次默认选中
+    if (!upstream || channelId != null) return;
+    const def = defaultChannelId(channels, upstream.id);
+    if (def != null) setChannelId(def);
+  }, [upstream?.id, channels]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!upstream) return;
     let alive = true;
@@ -168,8 +177,27 @@ export function BindChannelModal({ upstream, ownStationId, options, onClose, onD
   }, [upstream?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   // 选中的渠道被搜索挡住、或被收起的已禁用挡住时，不算选着
   const channel = choices?.visible.find((item) => item.channelId === channelId) ?? null;
+  const identifiedSame = !!upstream && channel?.identified?.state === "identified" && channel.identified.upstreamStationId === upstream.id;
+  const identifiedOther = !!upstream && channel?.identified?.state === "identified" && channel.identified.upstreamStationId && channel.identified.upstreamStationId !== upstream.id;
+  const identifiedUnsupported = channel?.identified?.state === "multi_key" || channel?.identified?.state === "keyless";
+  useEffect(() => {
+    if (!identifiedSame || !channel?.identified?.tokenId || !keys) return;
+    const match = keys.options.find((item) => !item.disabled && item.value === channel.identified!.tokenId);
+    if (match) setTokenId(match.value);
+  }, [identifiedSame, channel?.channelId, channel?.identified?.tokenId, keys]);
   const idleHint = useKeyIdleHint(ownStationId, channel?.channelId, upstream?.id, tokenId);
   if (!upstream) return null;
+  const releaseStopped = async () => {
+    if (!channel?.stoppedRotation) return;
+    setReleasing(true);
+    try {
+      await api("/api/reconciliation/channels/select-key", { body: { ownStationId, channelId: channel.channelId, changeMode: "release", expectedRuleId: channel.stoppedRotation.ruleId } });
+      message.success(M.releasedStopped);
+      await onDone();
+    } catch (error: any) {
+      message.error(describeError({ code: error?.code, message: error?.message }).text);
+    } finally { setReleasing(false); }
+  };
   const submit = async () => {
     setSaving(true);
     try {
@@ -181,7 +209,11 @@ export function BindChannelModal({ upstream, ownStationId, options, onClose, onD
       message.error(describeError({ code: error?.code, message: error?.message }).text);
     } finally { setSaving(false); }
   };
-  return <Modal open centered title={M.title} okText={M.ok} cancelText={M.cancel} okButtonProps={{ disabled: !channel || tokenId == null }} confirmLoading={saving} onCancel={onClose} onOk={() => void submit()} width="min(520px, calc(100vw - 24px))" className="jy-bind-modal" destroyOnHidden>
+  const selectChannel = (nextId: number) => {
+    setChannelId(nextId);
+    setTokenId(keys?.usable === 1 ? keys.options[0].value : null);
+  };
+  return <Modal open centered title={M.title} okText={M.ok} cancelText={M.cancel} okButtonProps={{ disabled: !channel || tokenId == null || identifiedUnsupported }} confirmLoading={saving} onCancel={onClose} onOk={() => void submit()} width="min(520px, calc(100vw - 24px))" className="jy-bind-modal" destroyOnHidden>
     <p className="jy-caption">{M.sub(upstream.name, upstream.address || "")}</p>
     <label className="jy-bind-label">{M.channel}</label>
     <Input
@@ -189,7 +221,7 @@ export function BindChannelModal({ upstream, ownStationId, options, onClose, onD
       onChange={(event) => setQuery(event.target.value)}
     />
     {choices?.noMatch ? <p className="jy-caption jy-bind-nomatch"><Sym kind="info" /><span>{M.noMatch}</span></p> : null}
-    <Radio.Group className="jy-bind-list" value={channel?.channelId ?? null} onChange={(event) => setChannelId(event.target.value)}>
+    <Radio.Group className="jy-bind-list" value={channel?.channelId ?? null} onChange={(event) => selectChannel(event.target.value)}>
       {choices?.visible.length ? choices.groups.map((group, index) => (
         <div key={group.title ?? index} role="group" aria-label={group.title ? (group.title === "match" ? M.groupMatch : M.groupOther) : undefined}>
           {group.title ? <div className="jy-bind-group">{group.title === "match" ? M.groupMatch : M.groupOther}</div> : null}
@@ -211,7 +243,11 @@ export function BindChannelModal({ upstream, ownStationId, options, onClose, onD
     {choices?.disabledCount ? <button type="button" className="jy-link-btn jy-bind-toggle" aria-expanded={showDisabled} onClick={() => setShowDisabled((on) => !on)}>{showDisabled ? M.hideDisabled : M.showDisabled(choices.disabledCount)}</button> : null}
     <label className="jy-bind-label">{M.key}</label>
     <KeySelect aria={M.key} placeholder={M.keyPlaceholder} value={tokenId} keys={keys} failed={failed} disabled={saving} onChange={setTokenId} />
-    {keys?.usable === 1 ? <p className="jy-caption jy-bind-hint">{CHANNEL_BINDING.bindModal.onlyOne}</p> : null}
+    {identifiedSame && channel?.identified?.tokenName ? <p className="jy-caption jy-bind-hint">{M.identifiedSame(channel.identified.tokenName)}</p> : keys?.usable === 1 ? <p className="jy-caption jy-bind-hint">{CHANNEL_BINDING.bindModal.onlyOne}</p> : null}
+    {identifiedOther ? <p className="jy-caption jy-bind-hint jy-bind-hint-warn" role="status">{M.identifiedOther(channel?.identified?.upstreamName || "另一个上游", channel?.identified?.tokenName || null)}</p> : null}
+    {identifiedUnsupported ? <p className="jy-caption jy-bind-hint jy-bind-hint-warn" role="status">{M.identifiedUnsupported}</p> : null}
+    {channel?.optedOut ? <p className="jy-caption jy-bind-hint">{M.optedOutHint}</p> : null}
+    {channel?.stoppedRotation ? <p className="jy-caption jy-bind-hint jy-bind-hint-warn" role="status">{M.stoppedRotationHint} <Button type="link" size="small" loading={releasing} onClick={() => void releaseStopped()}>{M.releaseStopped}</Button></p> : null}
     {idleHint && channel ? <p className="jy-caption jy-bind-hint jy-bind-hint-warn" role="status">{CHANNEL_BINDING.keyIdleHint(channel.name)}</p> : null}
     {failed ? <p className="jy-caption jy-bind-hint">{M.keysFailed}</p> : null}
   </Modal>;
@@ -321,5 +357,6 @@ export function UnbindModal({ channel, upstreamName, ownStationId, onClose, onDo
   };
   return <Modal open centered title={M.title(channel.name)} okText={M.ok} cancelText={M.cancel} okButtonProps={{ danger: true }} confirmLoading={saving} onCancel={onClose} onOk={() => void submit()} width={420} destroyOnHidden>
     <p>{M.body(channel.name, upstreamName)}</p>
+    <p className="jy-caption">{M.correctTip}</p>
   </Modal>;
 }

@@ -312,6 +312,37 @@ test("options：渠道带自己的地址；绑了的带上游、Key（名、分�
   assert.deepEqual(out.upstreams, [{ id: "up1", name: undefined }].map((item) => ({ id: item.id, name: all[1].name })));
 });
 
+test("options：带出缓存识别结果、用户曾解绑标记与已停止的换 Key 记录，并优先用识别结果推荐上游", async () => {
+  const f = fixture({
+    channels: [1, 2],
+    identified: [
+      { channelId: 1, keyless: false, slots: [slot("up1", 11)] },
+      { channelId: 2, keyless: false, slots: [{ index: 0, state: "not_found" }] },
+    ],
+    optouts: [{ ownStationId: "own", channelId: 1, atMs: 5 }],
+    stations: [own, { ...upMine, id: "up1", name: "一号上游", type: "newapi", baseUrl: "https://real-upstream.test" }],
+  });
+  f.state.rules = [{
+    id: "r-stopped",
+    enabled: false,
+    archivedAt: "2026-10-20T04:00:00Z",
+    ownStationId: "own",
+    upstreamStationId: "up1",
+    tokenId: 11,
+    tokenName: "k11",
+    channels: [{ channelId: 2 }],
+    keyIssue: { code: "KEY_ROTATION_TIME_REQUIRED", sinceMs: 100, observedByMs: 200, channelId: 2, upstreamStationId: "up1", tokenId: 12 },
+  }];
+  const out = await f.module.options("own");
+  const by = Object.fromEntries(out.channels.map((channel) => [channel.channelId, channel]));
+  assert.equal(by[1].suggestedUpstreamId, "up1", "代理地址走缓存识别也能推荐目标上游");
+  assert.equal(by[1].optedOut, true);
+  assert.deepEqual(by[1].identified, { state: "identified", upstreamStationId: "up1", upstreamName: "一号上游", tokenId: 11, tokenName: "k11" });
+  assert.equal(by[1].stoppedRotation, undefined);
+  assert.equal(by[2].optedOut, undefined);
+  assert.deepEqual(by[2].stoppedRotation, { ruleId: "r-stopped", upstreamStationId: "up1", tokenName: "k11" });
+});
+
 test("归档自营站不再读取渠道利润或停止原有规则", async () => {
   const f = fixture({ channels: [1], identified: [], stations: [{ ...own, archivedAt: "2026-10-09" }], rules: [running("rr_old", [1])] });
   await assert.rejects(f.module.options("own"), { code: "OWN_STATION_UNSET" });

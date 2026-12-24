@@ -127,16 +127,31 @@ export async function userGroupsPage(rt, { own, page, directory, ops, input, ref
     entry.at = now; cache.set(key, entry);
     entry.promise = (async () => {
       try {
-        budget(today ? 3 : 2);
         let usage, flow, at = now, cutoff = endMs;
         if (today) {
-          const result = await ops.refreshLive();
-          if (result.skipped) throw Object.assign(new Error("busy"), { code: "USER_DATA_BUSY" });
-          const live = rt._userOpsToday;
-          if (!live || live.stationId !== own.id || live.day !== dayKeyInTz(now, window.tz) || live.at < now - intervalMs) throw Object.assign(new Error("today unavailable"), { code: "USER_DATA_UNAVAILABLE" });
+          const todayKey = dayKeyInTz(now, window.tz);
+          const existing = rt._userOpsToday;
+          const freshLive = existing && existing.stationId === own.id && existing.day === todayKey && existing.at >= now - intervalMs ? existing : null;
+          let live = !refresh ? freshLive : null;
+          if (!live) {
+            const result = await ops.refreshLive();
+            const current = rt._userOpsToday;
+            if (result.skipped) {
+              const reusable = current && current.stationId === own.id && current.day === todayKey && current.at >= now - Math.max(intervalMs * 3, 5 * 60000) ? current : null;
+              if (!reusable) throw Object.assign(new Error("busy"), { code: "USER_DATA_BUSY" });
+              live = reusable;
+            } else {
+              live = current;
+            }
+          }
+          if (!live || live.stationId !== own.id || live.day !== todayKey || live.at < now - Math.max(intervalMs * 3, 5 * 60000)) {
+            throw Object.assign(new Error("today unavailable"), { code: "USER_DATA_UNAVAILABLE" });
+          }
+          budget(1);
           usage = live.rows.filter(row => row.hourMs >= startMs); cutoff = live.at; at = live.at;
           flow = await readers.flow(own, startMs, cutoff, { includeQuotaUnits: true });
         } else {
+          budget(2);
           [usage, flow] = await Promise.all([readers.user(own, startMs, endMs, "user", { includeQuotaUnits: true }), readers.flow(own, startMs, endMs, { includeQuotaUnits: true })]);
         }
         entry.data = { usage, flow, live: today, quotaPerUnit: await readers.unit(own), startMs, endMs: cutoff, at }; entry.error = null;

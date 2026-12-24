@@ -83,6 +83,7 @@ export function UserGroupsTab({ data, base, query, rangeKey, userId, loading, er
       <p className="jy-caption">{data ? `${new Date(data.startMs).toLocaleDateString("zh-CN", { timeZone: tz })} — ${new Date(data.endMs - 1).toLocaleDateString("zh-CN", { timeZone: tz })}` : "正在读取所选时间范围"}</p>
       <p className="jy-ug-drawer-total">所选时间内总消费 <strong className="jy-num">{money(selected?.total, rate)}</strong></p>
       {selected ? <GroupDetails row={selected} groups={selected.groups} rate={rate} /> : <p className="jy-ug-empty">正在读取该用户的渠道分组消费。</p>}
+      {selected ? <p className="jy-ug-drawer-foot"><Link className="jy-link" href={`/users?tab=users&user=${selected.id}`}>查看完整用户详情 →</Link></p> : null}
       <p className="jy-caption jy-ug-drawer-foot">{ratioNote}余额始终显示当前值；占比以该用户在同一时间内的全部消费为准。</p>
     </Drawer>
   </section>;

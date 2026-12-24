@@ -34,7 +34,7 @@ export type BigUsersResponse = {
   inactiveSaved?: InactiveSavedBigUser[];
 };
 export type UsersPage = {
-  starting?: boolean; unset?: boolean; asOf: number; syncedMs: number; tz: string; today: string; rate: number; ownStationId: string; level1Days?: number;
+  starting?: boolean; unset?: boolean; asOf: number; syncedMs: number; tz: string; today: string; rate: number; rateSource?: string; ownStationId: string; level1Days?: number;
   basicOnly?: boolean; paused?: boolean; directoryError?: string | null;
   balanceSyncedMs?: number; todaySyncedMs?: number | null; statsSyncedMs?: number; refreshIntervalMs?: number; syncErrors?: string[];
   ready: { backfillDone?: boolean; week?: boolean; compare?: boolean; churn?: boolean; down?: boolean; balance?: boolean; prepaidCompare?: boolean };
@@ -171,7 +171,7 @@ export const parseOnly = (raw: string | null): Only => ((ONLY_VALUES as readonly
 export const parseScope = (raw: string | null, big = false): Scope => (raw === "all" ? "all" : raw === "active30" ? "active30" : big ? "all" : "active30");
 export const SORT_KEYS: readonly SortKey[] = ["user", "week", "today", "balance", "days", "last"];
 export const parseSort = (raw: string | null, dir: string | null): { key: SortKey; dir: "asc" | "desc" } =>
-  ((SORT_KEYS as readonly string[]).includes(raw ?? "") ? { key: raw as SortKey, dir: dir === "asc" ? "asc" : dir === "desc" ? "desc" : ["balance", "days", "user"].includes(raw!) ? "asc" : "desc" } : { key: "balance", dir: "asc" });
+  ((SORT_KEYS as readonly string[]).includes(raw ?? "") ? { key: raw as SortKey, dir: dir === "asc" ? "asc" : dir === "desc" ? "desc" : ["balance", "days", "user"].includes(raw!) ? "asc" : "desc" } : { key: "today", dir: "desc" });
 export const parseGroups = (raw: string | null): string[] => (raw ? raw.split(",").map((value) => value.trim()).filter(Boolean) : []);
 export const parsePageNo = (raw: string | null): number => (/^\d+$/.test(raw || "") && Number(raw) >= 1 ? Number(raw) : 1);
 
@@ -184,7 +184,7 @@ export function listQueryString(query: ListQuery): string {
   if (query.big) params.set("big", "1");
   if (query.only !== "all") params.set("only", query.only);
   if (query.groups.length) params.set("group", query.groups.join(","));
-  if (query.sort !== "balance" || query.dir !== "asc") { params.set("sort", query.sort); params.set("dir", query.dir); }
+  if (query.sort !== "today" || query.dir !== "desc") { params.set("sort", query.sort); params.set("dir", query.dir); }
   if (query.page > 1) params.set("page", String(query.page));
   if (query.q.trim()) params.set("q", query.q.trim());
   return params.toString();

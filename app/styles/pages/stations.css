@@ -10,12 +10,12 @@
 .jy-stations-panel { min-width: 0; }
 /* 隐藏的读屏说明也定位在表内，随横向滚动容器裁切，避免把平板整页撑宽。 */
 .jy-stations-table { position: relative; min-width: 1080px; table-layout: fixed; }
-.jy-stations-col-name { width: 20%; }
-.jy-stations-col-status { width: 14%; }
-.jy-stations-col-ch { width: 8%; }
-.jy-stations-col-balance { width: 19%; }
-.jy-stations-col-burn { width: 12%; }
-.jy-stations-col-days { width: 15%; }
+.jy-stations-col-name { width: 21%; }
+.jy-stations-col-status { width: 13%; }
+.jy-stations-col-ch { width: 9%; }
+.jy-stations-col-balance { width: 18%; }
+.jy-stations-col-burn { width: 14%; }
+.jy-stations-col-days { width: 13%; }
 .jy-stations-col-actions { width: 12%; }
 table.jy-data.jy-stations-table th { background: var(--jy-sheet); }
 
@@ -148,7 +148,7 @@ table.jy-data.jy-stations-table td { padding-block: 14px; line-height: 22px; fon
   .jy-stations-m .m-value .jy-sub-money { margin-top: 2px; font-size: 12px; }
   .jy-stations-m .m-links { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 4px 12px; min-width: 0; color: var(--jy-ink-3); font-size: 12px; }
   .jy-stations-m .m-links:empty { display: none; }
-  .jy-stations-m .m-links .jy-stations-channels { min-height: 32px; }
+  .jy-stations-m .m-links .jy-stations-channels { min-height: 32px; flex-direction: row; align-items: center; gap: 6px; }
   .jy-stations-m .m-links .jy-stations-sub { min-width: 0; margin-top: 0; }
   .jy-stations-type { width: 100%; }
   .jy-stations-purchase { grid-template-columns: minmax(0, 1fr) 96px; }
@@ -190,7 +190,23 @@ table.jy-data.jy-stations-table td { padding-block: 14px; line-height: 22px; fon
 .jy-tip-wrap { display: inline-flex; }
 
 /* 上游列表「渠道」一列和右边的渠道抽屉 */
-.jy-stations-channels { padding: 0; border: 0; background: none; color: var(--jy-link, #2f54eb); cursor: pointer; font: inherit; text-align: left; }
+.jy-stations-channels { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 2px; padding: 0; border: 0; background: none; color: var(--jy-link, #2f54eb); cursor: pointer; font: inherit; text-align: right; }
+.jy-stations-ch-warn { font-size: 11px; line-height: 16px; color: var(--jy-warn, #d97706); font-weight: 500; }
+.jy-stations-summary { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; }
+.jy-stations-kpi { display: inline-flex; align-items: baseline; gap: 8px; padding: 8px 12px; border: 1px solid var(--jy-rule); border-radius: var(--jy-r2); background: var(--jy-sheet); color: var(--jy-ink-2); font: inherit; font-size: 13px; line-height: 20px; font-variant-numeric: tabular-nums; cursor: pointer; }
+.jy-stations-kpi.is-static { cursor: default; }
+.jy-stations-kpi:not(.is-static):hover { border-color: var(--jy-cobalt); color: var(--jy-ink); }
+.jy-stations-kpi.is-active { border-color: var(--jy-cobalt); background: var(--jy-cobalt-tint); }
+.jy-stations-kpi strong { font-size: 15px; font-weight: 600; color: var(--jy-ink); }
+.jy-stations-kpi.is-warn strong { color: var(--jy-warn, #d97706); }
+.jy-stations-kpi.is-crit strong { color: var(--jy-crit, #dc2626); }
+.jy-stations-kpi small { font-size: 12px; color: var(--jy-ink-3); }
+.jy-stations-pin-btn { flex: none; padding: 0 2px; border: 0; background: none; color: var(--jy-ink-3); cursor: pointer; font-size: 14px; line-height: 20px; }
+.jy-stations-pin-btn:hover { color: var(--jy-warn, #d97706); }
+.jy-stations-pin-btn.is-pinned { color: var(--jy-warn, #d97706); }
+.jy-stations-active-toggle { font-size: 13px; color: var(--jy-ink-2); white-space: nowrap; }
+.jy-stations-batch-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 0 20px 12px; padding: 8px 12px; border: 1px solid var(--jy-rule); border-radius: var(--jy-r2); background: var(--jy-sunken); }
+.jy-stations-batch-list { margin: 0; padding-left: 20px; max-height: 200px; overflow-y: auto; font-size: 13px; line-height: 22px; color: var(--jy-ink); }
 .jy-key-ratio { color: var(--jy-ink-2); font-size: 14px; line-height: 22px; font-variant-numeric: tabular-nums; }
 .jy-key-ratio b { color: var(--jy-ink); font-weight: 600; white-space: nowrap; }
 .jy-channels-ratio { display: flex; flex-direction: column; gap: 3px; margin-top: 6px; }

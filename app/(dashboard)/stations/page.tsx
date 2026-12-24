@@ -7,7 +7,7 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } fr
 import type { MouseEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { App, Button, Dropdown, Grid, Input, Modal, Select, Tooltip } from "antd";
+import { App, Button, Checkbox, Dropdown, Grid, Input, Modal, Select, Tooltip } from "antd";
 import type { MenuProps } from "antd";
 import { api, readWorkflowDestination, type StationListResponse, type StationRates } from "../../../lib/client";
 import { ProcurementTags } from "./procurement-fields";
@@ -54,9 +54,12 @@ import type { StationDrawerHandle } from "./station-drawer";
 
 const FILTERS = ["all", "attention", "ok", "archived"] as const;
 type Filter = (typeof FILTERS)[number];
-const SORTS = ["", "balance", "-balance", "days", "-days", "burn", "-burn"] as const;
+const SORTS = ["", "-today", "today", "balance", "-balance", "days", "-days", "burn", "-burn"] as const;
 type Sort = (typeof SORTS)[number];
 const COLS = 7;
+const STORAGE_PINNED = "jy-stations-pinned";
+const STORAGE_SORT = "jy-stations-sort";
+const STORAGE_ACTIVE_ONLY = "jy-stations-active-only";
 
 const REFRESH = workflowActionMeta("refresh").label;
 const DELETE = workflowActionMeta("delete_upstream");
@@ -141,15 +144,43 @@ const COPY = Object.freeze({
   clearFilters: "清除筛选",
   col: Object.freeze({ name: "上游", status: "状态", balance: "余额", burn: "日均花费", days: "可用天数", actions: "操作" }),
   views: "上游资源的标签页",
-  search: "搜索名称或地址",
+  search: "搜索上游、地址、渠道或 Key",
   searchAria: "搜索上游",
+  summaryAria: "上游概况",
+  summaryActive: "在用上游",
+  summaryAttention: "需处理",
+  summaryLowRunway: "快用完或已用完",
+  summaryUnreadable: "读不到余额",
+  summaryPendingRotation: "待确认换 Key",
+  summaryUnbound: "未绑启用渠道",
+  summaryRatedBalance: "已折算余额",
+  summaryUnratedHint: (n: number) => `另有 ${n} 个上游未设汇率`,
+  summaryPinned: "已置顶",
+  summaryZombie: "空置可归档",
+  activeOnly: "仅看跑量中",
+  pin: "置顶关注",
+  unpin: "取消置顶",
+  pinAria: (name: string, pinned: boolean) => `${pinned ? "取消置顶" : "置顶关注"} ${name}`,
+  markNoRenewal: "标为不再续费",
+  resumeRenewal: "恢复续费",
+  markedNoRenewal: (name: string) => `已将「${name}」标为不再续费，沉底并暂停余额提醒`,
+  resumedRenewal: (name: string) => `已恢复「${name}」的续费提醒`,
+  updateNoRenewalFailed: "修改续费状态失败",
+  viewChannels: "查看渠道",
+  zombieBarText: (n: number) => `当前筛出 ${n} 个空置上游（余额已空、没有启用渠道且今日无花费）`,
+  batchArchiveBtn: "一键归档空置上游",
+  batchArchiveTitle: (n: number) => `归档这 ${n} 个空置上游？`,
+  batchArchiveDesc: "归档后不再刷新和提醒，历史数据完整保留，随时可在「已归档」里恢复。",
+  batchArchiveDone: (n: number) => `已归档 ${n} 个空置上游`,
+  batchArchiveFailed: "批量归档失败",
   byStatus: "按状态筛选",
   byType: "按类型筛选",
   allTypes: "全部类型",
   sortLabel: "排序",
   sortAria: "上游排序",
   sortOptions: [
-    { value: "", label: "需处理优先" },
+    { value: "", label: "主力优先" },
+    { value: "-today", label: "今日花费从高到低" }, { value: "today", label: "今日花费从低到高" },
     { value: "balance", label: "余额从低到高" }, { value: "-balance", label: "余额从高到低" },
     { value: "days", label: "可用时间从短到长" }, { value: "-days", label: "可用时间从长到短" },
     { value: "-burn", label: "日均花费从高到低" }, { value: "burn", label: "日均花费从低到高" },
@@ -249,10 +280,46 @@ export default function StationsPage() {
   const [queryParam, setQueryParam] = useUrlState<string>("q", "");
   const [query, setQuery] = useState(queryParam);
   const [filter, setFilter] = useUrlState<Filter>("filter", "all", FILTERS);
+  const [kpiFilter, setKpiFilter] = useState<"" | "pinned" | "low" | "unreadable" | "rotation" | "zombie">("");
   const [typeFilter, setTypeFilter] = useUrlState<string>("type", "");
   const [sort, setSort] = useUrlState<Sort>("sort", "", SORTS);
+  const [activeOnly, setActiveOnly] = useState(false);
+  const [pinnedIds, setPinnedIds] = useState<string[]>([]);
+  const [batchArchiveOpen, setBatchArchiveOpen] = useState(false);
+  const [batchArchiving, setBatchArchiving] = useState(false);
+  const [togglingRenewalIds, setTogglingRenewalIds] = useState<Record<string, boolean>>({});
   const [params, setParams] = useUrlParams();
   const editParam = params.get("edit"), focusParam = params.get("focus"), restoreParam = params.get("restore");
+
+  // 记住用户的置顶关注、跑量开关与上次排序（地址栏显式传了 sort 时不覆盖）
+  useEffect(() => {
+    try {
+      const savedPins = JSON.parse(localStorage.getItem(STORAGE_PINNED) || "[]");
+      if (Array.isArray(savedPins)) setPinnedIds(savedPins.map(String));
+      if (localStorage.getItem(STORAGE_ACTIVE_ONLY) === "1") setActiveOnly(true);
+      const savedSort = localStorage.getItem(STORAGE_SORT) as Sort | null;
+      if (!params.get("sort") && savedSort && (SORTS as readonly string[]).includes(savedSort)) {
+        setSort(savedSort);
+      }
+    } catch {}
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const onChangeSort = (next: Sort) => {
+    setSort(next);
+    try { localStorage.setItem(STORAGE_SORT, next); } catch {}
+  };
+  const onToggleActiveOnly = (checked: boolean) => {
+    setActiveOnly(checked);
+    try { localStorage.setItem(STORAGE_ACTIVE_ONLY, checked ? "1" : "0"); } catch {}
+  };
+  const togglePin = (id: string) => {
+    setPinnedIds((prev) => {
+      const next = prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id];
+      try { localStorage.setItem(STORAGE_PINNED, JSON.stringify(next)); } catch {}
+      return next;
+    });
+  };
+  const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
 
   // 写地址栏是异步的：记住自己写进去的值，回声到达时不回填输入框，否则会吞掉这期间新打的字
   const lastWrittenQuery = useRef(queryParam);
@@ -302,7 +369,7 @@ export default function StationsPage() {
   // 轮询和手动刷新可能重叠，全部落地才算刷新结束
   const reloading = useRef(0);
   // 始终带上归档与暂停监控的资源：“已归档”只是一个筛选；暂停监控的资源在上游账单中管理
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (syncAux = true) => {
     reloading.current += 1;
     setLoadingList(true);
     try {
@@ -325,7 +392,7 @@ export default function StationsPage() {
     } finally {
       reloading.current -= 1;
       if (!reloading.current) setLoadingList(false);
-      setAccountsToken((n) => n + 1);
+      if (syncAux) setAccountsToken((n) => n + 1);
     }
   }, []);
 
@@ -358,7 +425,7 @@ export default function StationsPage() {
   useEffect(() => {
     const t = setInterval(() => {
       if (document.hidden) return;
-      reload().catch(() => {});
+      reload(false).catch(() => {});
     }, refreshSec * 1000);
     return () => clearInterval(t);
   }, [refreshSec, reload]);
@@ -436,7 +503,6 @@ export default function StationsPage() {
     try {
       const r = await api(`/api/stations/${s.id}/refresh`, { method: "POST", body: {} });
       setStations((list) => list.map((x) => (x.id === s.id ? { ...x, ...(r.station || {}), balance: r.balance } : x)));
-      setAccountsToken((n) => n + 1);
       const done = refreshOneText(stationDisplayName(s), r.balance);
       if (done.ok) message.success(done.text);
       else message.warning(done.text);
@@ -518,6 +584,41 @@ export default function StationsPage() {
       message.error(failureText(COPY.deleteFailed, e));
     } finally {
       setPurging(false);
+    }
+  };
+
+  const onToggleNoRenewal = async (s: any) => {
+    const next = !s.noRenewal;
+    setTogglingRenewalIds((m) => ({ ...m, [s.id]: true }));
+    try {
+      await api(`/api/stations/${s.id}`, { method: "PUT", body: { noRenewal: next } });
+      setStations((list) => list.map((x) => (x.id === s.id ? { ...x, noRenewal: next } : x)));
+      message.success(next ? COPY.markedNoRenewal(stationDisplayName(s)) : COPY.resumedRenewal(stationDisplayName(s)));
+    } catch (e) {
+      message.error(failureText(COPY.updateNoRenewalFailed, e));
+    } finally {
+      setTogglingRenewalIds((m) => ({ ...m, [s.id]: false }));
+    }
+  };
+
+  const onBatchArchiveZombies = async (targets: StationView[]) => {
+    if (!targets.length) return;
+    setBatchArchiving(true);
+    let doneCount = 0;
+    try {
+      for (const v of targets) {
+        await api(`/api/stations/${v.s.id}`, { method: "DELETE" });
+        doneCount += 1;
+      }
+      setBatchArchiveOpen(false);
+      setKpiFilter("");
+      message.success(COPY.batchArchiveDone(doneCount));
+      await reload();
+    } catch (e) {
+      message.error(failureText(COPY.batchArchiveFailed, e));
+      if (doneCount > 0) await reload().catch(() => {});
+    } finally {
+      setBatchArchiving(false);
     }
   };
 
@@ -603,59 +704,183 @@ export default function StationsPage() {
 
   const live = views.filter((v) => !v.archived);
   const archived = views.filter((v) => v.archived);
+  const { channelsByUpstream, pendingRotationByUpstream, totalPendingRotations, unboundEnabledCount } = useMemo(() => {
+    const byUpstream = new Map<string, ChannelOption[]>();
+    const pendingByUpstream = new Map<string, number>();
+    let totalPending = 0;
+    let unboundEnabled = 0;
+    if (channelOptions.options?.ok) {
+      for (const ch of channelOptions.options.channels) {
+        if (ch.upstreamStationId) {
+          const id = String(ch.upstreamStationId);
+          const list = byUpstream.get(id) || [];
+          list.push(ch);
+          byUpstream.set(id, list);
+          if (ch.rotation) {
+            pendingByUpstream.set(id, (pendingByUpstream.get(id) || 0) + 1);
+            totalPending += 1;
+          }
+        } else if (ch.enabled) {
+          unboundEnabled += 1;
+        }
+      }
+    }
+    return {
+      channelsByUpstream: byUpstream,
+      pendingRotationByUpstream: pendingByUpstream,
+      totalPendingRotations: totalPending,
+      unboundEnabledCount: unboundEnabled,
+    };
+  }, [channelOptions.options]);
   // 「需处理」与「无需处理」互补，两者相加等于「全部」
-  const needsWork = (v: StationView) => v.attention || v.level === "crit" || v.level === "warn";
+  const needsWork = (v: StationView) => v.attention || v.level === "crit" || v.level === "warn" || (pendingRotationByUpstream.get(v.id) || 0) > 0;
   const counts: Record<Filter, number> = {
     all: live.length,
     attention: live.filter(needsWork).length,
     ok: live.filter((v) => !needsWork(v)).length,
     archived: archived.length,
   };
+  const isUnreadableUpstream = (v: StationView) => !v.s.isOwn && (!!v.issue || (!v.fixed && !!v.s.balance && !v.s.balance.ok));
+  const isLowRunwayUpstream = (v: StationView) => !v.s.isOwn && !isUnreadableUpstream(v) && !v.fixed && !v.s.noRenewal && (v.level === "crit" || (v.s.balance?.ok && Number(v.s.balance.remaining) <= 0));
+  const boundInfoOf = (v: StationView) => {
+    const bound = channelsByUpstream.get(v.id) || [];
+    const enabledCount = bound.filter((ch) => ch.enabled !== false).length;
+    return { boundCount: bound.length, enabledCount };
+  };
+  // 渠道全禁用且今日无花费、或零消耗空站、或无今日花费的 ≤$1 残余零头站：默认排序降权沉底，避免压过跑量主力
+  const isDemotedUpstream = (v: StationView) => {
+    if (v.s.isOwn || v.s.noRenewal || v.fixed || v.archived || pinnedSet.has(v.id)) return false;
+    const { boundCount, enabledCount } = boundInfoOf(v);
+    const todayUsed = Number(v.s.todayUsed) || 0;
+    const burnPerDay = Number(v.s.prediction?.burnPerDay) || 0;
+    const ok = !!v.s.balance?.ok;
+    const rem = ok ? Number(v.s.balance.remaining) : null;
+    if (boundCount > 0 && enabledCount === 0 && todayUsed <= 0) return true;
+    if (ok && rem != null && rem <= 0 && burnPerDay <= 0 && todayUsed <= 0) return true;
+    if (ok && rem != null && rem > 0 && rem <= 1 && todayUsed <= 0) return true;
+    return false;
+  };
+  const isActiveRunning = (v: StationView) => {
+    if (v.archived) return true;
+    if (v.s.isOwn || pinnedSet.has(v.id) || (pendingRotationByUpstream.get(v.id) || 0) > 0) return true;
+    if (Number(v.s.todayUsed) > 0) return true;
+    if (isDemotedUpstream(v) || v.s.noRenewal) return false;
+    const { enabledCount } = boundInfoOf(v);
+    return enabledCount > 0 || Number(v.s.prediction?.burnPerDay) > 0 || v.fixed || isUnreadableUpstream(v);
+  };
+  const isZombieUpstream = (v: StationView) => {
+    if (v.s.isOwn || v.fixed || v.archived || pinnedSet.has(v.id)) return false;
+    const { enabledCount } = boundInfoOf(v);
+    const todayUsed = Number(v.s.todayUsed) || 0;
+    const burnPerDay = Number(v.s.prediction?.burnPerDay) || 0;
+    return !!v.s.balance?.ok && Number(v.s.balance.remaining) <= 0 && todayUsed <= 0 && burnPerDay <= 0 && enabledCount === 0;
+  };
+  const zombieUpstreams = useMemo(() => live.filter(isZombieUpstream), [live, channelsByUpstream, pinnedSet]); // eslint-disable-line react-hooks/exhaustive-deps
+  const pinnedLiveCount = useMemo(() => live.filter((v) => !v.s.isOwn && pinnedSet.has(v.id)).length, [live, pinnedSet]);
+  const summaryStats = useMemo(() => {
+    const upstreams = live.filter((v) => !v.s.isOwn);
+    let lowRunway = 0, unreadable = 0, ratedCny = 0, ratedCount = 0, unratedCount = 0;
+    for (const v of upstreams) {
+      if (isUnreadableUpstream(v)) unreadable += 1;
+      else if (isLowRunwayUpstream(v)) lowRunway += 1;
+      if (!v.fixed && v.s.balance?.ok) {
+        const isExplicitRate = v.rateSource !== "default" || v.s.balance.currency === "CNY";
+        if (isExplicitRate && v.rate != null) {
+          ratedCny += Number(v.s.balance.remaining) * v.rate;
+          ratedCount += 1;
+        } else {
+          unratedCount += 1;
+        }
+      }
+    }
+    return { activeUpstreams: upstreams.length, lowRunway, unreadable, ratedCny, ratedCount, unratedCount };
+  }, [live]);
 
   // 默认排序按需要关注的程度：档位和那几件事里最严重的那个（ui-design-spec §5.2）
   const rankOf = (v: StationView) => Math.min(LEVEL_ORDER[v.level], ...todosOf(v).map((a: any) => LEVEL_ORDER[a.level as keyof typeof LEVEL_ORDER] ?? Infinity));
   const q = query.trim().toLowerCase();
   const byStatus = filter === "archived" ? archived : filter === "attention" ? live.filter(needsWork) : filter === "ok" ? live.filter((v) => !needsWork(v)) : live;
-  const matched = byStatus
+  const byKpi = kpiFilter === "pinned" ? live.filter((v) => !v.s.isOwn && pinnedSet.has(v.id))
+    : kpiFilter === "low" ? byStatus.filter(isLowRunwayUpstream)
+    : kpiFilter === "unreadable" ? byStatus.filter(isUnreadableUpstream)
+    : kpiFilter === "rotation" ? byStatus.filter((v) => (pendingRotationByUpstream.get(v.id) || 0) > 0)
+    : kpiFilter === "zombie" ? live.filter(isZombieUpstream)
+    : byStatus;
+  const matched = byKpi
+    .filter((v) => !activeOnly || filter === "archived" || kpiFilter === "zombie" || isActiveRunning(v))
     .filter((v) => !typeFilter || v.s.type === typeFilter)
-    .filter((v) => !q || [v.s.name, v.s.baseUrl, v.host, v.s.balance?.account].some((x) => String(x || "").toLowerCase().includes(q)));
-  // 默认排法（lib/upstream-order.js）：要马上动手的 → 正在花钱的（照最近的花法还能撑多少小时）→ 没在花钱的（按余额）→ 自营站点和不再续费的；点表头排序和已归档标签页照旧
+    .filter((v) => {
+      if (!q) return true;
+      const aliases = Array.isArray(v.s.aliases) ? v.s.aliases : [];
+      if ([v.s.name, v.s.baseUrl, v.host, v.s.balance?.account, ...aliases].some((x) => String(x || "").toLowerCase().includes(q))) return true;
+      const boundChannels = channelsByUpstream.get(v.id);
+      if (boundChannels?.some((ch) => [ch.name, String(ch.channelId), ch.tokenName, ch.address].some((x) => String(x || "").toLowerCase().includes(q)))) return true;
+      return false;
+    });
+  // 默认排法（lib/upstream-order.js）：置顶关注 → 高危主力 → 正在跑量的主力 → 停用降权/闲置 → 自营站点和不再续费的；点表头排序和已归档标签页照旧
   const byDays = (dir: 1 | -1) => (a: StationView, b: StationView) => compareNumbers(a.sortDays, b.sortDays, dir) || String(a.s.name).localeCompare(String(b.s.name), "zh-CN");
   const sortKey = sort.replace(/^-/, "");
   const sortDirection = sort.startsWith("-") ? "desc" : "asc";
+  const fallbackUsdRate = rates.exchangeRate?.rate && Number(rates.exchangeRate.rate) > 0 ? Number(rates.exchangeRate.rate) : null;
+  const sortRateOf = (v: StationView) => {
+    if (v.rate == null) return null;
+    if (v.rateSource === "default" && v.s.balance?.currency !== "CNY" && fallbackUsdRate != null) return fallbackUsdRate;
+    return v.rate;
+  };
   const sortValue = (v: StationView) => {
     if (sortKey === "days") return v.sortDays;
-    if (sortKey === "balance") return !v.fixed && v.rate != null && v.s.balance?.ok ? Number(v.s.balance.remaining) * v.rate : null;
+    const rate = sortRateOf(v);
+    if (sortKey === "today") {
+      if (v.archived) return null;
+      return !v.fixed && rate != null && v.s.balance?.ok && v.s.todayUsed != null ? Number(v.s.todayUsed) * rate : null;
+    }
+    if (sortKey === "balance") return !v.fixed && rate != null && v.s.balance?.ok ? Number(v.s.balance.remaining) * rate : null;
     if (v.archived) return null;
-    return v.fixed ? v.fx?.daily ?? null : v.rate != null && v.s.prediction?.burnPerDay != null ? v.s.prediction.burnPerDay * v.rate : null;
+    return v.fixed ? v.fx?.daily ?? null : rate != null && v.s.prediction?.burnPerDay != null ? v.s.prediction.burnPerDay * rate : null;
   };
   const orderedViews = (() => {
-    if (sort) return [...matched].sort((a, b) => compareNumbers(sortValue(a), sortValue(b), sortDirection === "asc" ? 1 : -1) || String(a.s.name).localeCompare(String(b.s.name), "zh-CN"));
+    if (sort) {
+      return [...matched].sort((a, b) => {
+        const pa = !a.archived && !a.s.isOwn && pinnedSet.has(a.id) ? 0 : 1;
+        const pb = !b.archived && !b.s.isOwn && pinnedSet.has(b.id) ? 0 : 1;
+        if (pa !== pb) return pa - pb;
+        return compareNumbers(sortValue(a), sortValue(b), sortDirection === "asc" ? 1 : -1) || String(a.s.name).localeCompare(String(b.s.name), "zh-CN");
+      });
+    }
     if (filter === "archived") return [...matched].sort((a, b) => rankOf(a) - rankOf(b) || byDays(1)(a, b));
     const byId = new Map(matched.map((v) => [v.id, v]));
     return orderUpstreams(matched.map((v) => {
       const b = v.s.balance, ok = !!b?.ok;
+      const rate = sortRateOf(v);
       return {
-        id: v.id, name: String(v.s.name ?? ""), bottom: !!v.s.isOwn || !!v.s.noRenewal, red: todosOf(v).some((a: any) => a.level === "crit"),
+        id: v.id, name: String(v.s.name ?? ""),
+        pinned: !v.s.isOwn && pinnedSet.has(v.id),
+        demoted: isDemotedUpstream(v),
+        bottom: !!v.s.isOwn || !!v.s.noRenewal,
+        red: todosOf(v).some((a: any) => a.level === "crit") || (pendingRotationByUpstream.get(v.id) || 0) > 0,
         empty: ok && !v.fixed && Number(b.remaining) <= 0, unreadable: !v.fixed && (!!v.issue || (!!b && !ok)),
-        remaining: ok ? Number(b.remaining) : null, burnPerDay: v.s.prediction?.burnPerDay, cny: ok && v.rate != null ? Number(b.remaining) * v.rate : null,
+        remaining: ok ? Number(b.remaining) : null, burnPerDay: v.s.prediction?.burnPerDay,
+        cny: ok && rate != null ? Number(b.remaining) * rate : null,
+        todayCny: ok && rate != null && v.s.todayUsed != null ? Number(v.s.todayUsed) * rate : 0,
         endAt: v.fixed && v.fx?.active && v.fx.nextEnd != null ? v.fx.nextEnd : null,
       };
     }), Date.now()).map((item) => byId.get(item.id)!);
   })();
-  const holdOrder = editorOpen || menuOpen || issueOpenId != null || !!channelsOf || binding || !!unbinding || !!swapping || !!trendStation || !!archiveTarget || !!purgeTarget;
+  const holdOrder = editorOpen || menuOpen || issueOpenId != null || !!channelsOf || binding || !!unbinding || !!swapping || !!trendStation || !!archiveTarget || !!purgeTarget || batchArchiveOpen;
   const rowIds = keepOrder(lastOrder.current, orderedViews.map((v) => v.id), holdOrder);
   lastOrder.current = rowIds;
   const viewById = new Map(orderedViews.map((v) => [v.id, v]));
   const rows = rowIds.map((id) => viewById.get(id)!);
-  const filtered = !!q || !!typeFilter || filter !== "all";
+  const filtered = !!q || !!typeFilter || filter !== "all" || !!kpiFilter || activeOnly;
   const clearFilters = () => {
     setQuery("");
+    setKpiFilter("");
+    onToggleActiveOnly(false);
     // 同搜索框：记下写进去的空值，回声到达时不清掉这期间新打的字
     lastWrittenQuery.current = "";
     setParams({ filter: null, type: null, q: null });
   };
-  const onSort = (key: "balance" | "days" | "burn") => setSort(sortKey === key ? (sortDirection === "asc" ? `-${key}` : key) : key === "burn" ? "-burn" : key);
+  const onSort = (key: "balance" | "days" | "burn") => onChangeSort(sortKey === key ? (sortDirection === "asc" ? `-${key}` : key) : key === "burn" ? "-burn" : key);
 
   // 弹窗内 KPI 用列表里的最新站点数据（轮询会更新）
   const trendCur = trendStation ? stations.find((x) => x.id === trendStation.id) || trendStation : null;
@@ -753,6 +978,23 @@ export default function StationsPage() {
     );
   };
 
+  const pinButton = (v: StationView) => {
+    if (v.archived || v.s.isOwn) return null;
+    const pinned = pinnedSet.has(v.id);
+    return (
+      <button
+        type="button"
+        className={`jy-stations-pin-btn${pinned ? " is-pinned" : ""}`}
+        aria-pressed={pinned}
+        title={pinned ? COPY.unpin : COPY.pin}
+        aria-label={COPY.pinAria(stationDisplayName(v.s), pinned)}
+        onClick={() => togglePin(v.id)}
+      >
+        {pinned ? "★" : "☆"}
+      </button>
+    );
+  };
+
   const resourceCell = (v: StationView) => {
     const s = v.s;
     const b = s.balance;
@@ -760,6 +1002,7 @@ export default function StationsPage() {
     return (
       <div className="jy-res-name">
         <div className="jy-stations-name-line">
+          {pinButton(v)}
           <button type="button" className="link" title={stationDisplayName(s)} aria-describedby={EDIT_HINT_ID} onClick={(e) => openEditor(s, e.currentTarget)}>{stationDisplayName(s)}</button>
           {s.isOwn ? <em className="jy-tag jy-tag--type jy-stations-flag">{COPY.own}</em> : null}
           {/* 自营站点本来就不算进利润（countsInProfit），编辑页也不给这个开关，不挂这个标签 */}
@@ -826,13 +1069,15 @@ export default function StationsPage() {
   };
 
   // 沿用余额的现有单位；有换算金额时补一行，默认 1:1 不重复提示。
-  // 「渠道」一列：这个上游下挂了几个渠道、几个要处理；不能挂渠道的上游类型写「—」。都能点开右边的抽屉
+  // 「渠道」一列：这个上游下挂了几个渠道、几个待换 Key；不能挂渠道的上游类型写「—」。都能点开右边的抽屉
   const channelCell = (v: StationView) => {
-    const listed = channelOptions.options?.ok ? channelOptions.options.channels.filter((item) => item.upstreamStationId === v.id) : null;
-    if (v.archived || v.s.isOwn || !BINDABLE_UPSTREAM_TYPES.includes(v.s.type) || !listed) return <span className="jy-muted">{CHANNEL_BINDING.cell.unsupported}</span>;
+    if (v.archived || v.s.isOwn || !BINDABLE_UPSTREAM_TYPES.includes(v.s.type) || !channelOptions.options?.ok) return <span className="jy-muted">{CHANNEL_BINDING.cell.unsupported}</span>;
+    const bound = channelsByUpstream.get(v.id) || [];
+    const pendingCount = pendingRotationByUpstream.get(v.id) || 0;
     const name = stationDisplayName(v.s);
     return <button type="button" className="jy-link-btn jy-stations-channels" aria-label={CHANNEL_BINDING.drawerTitle(name)} onClick={() => setChannelsOf({ id: v.id, name, address: hostOf(v.s.baseUrl) })}>
-      {listed.length ? CHANNEL_BINDING.cell.count(listed.length) : CHANNEL_BINDING.cell.none}
+      <span>{bound.length ? CHANNEL_BINDING.cell.count(bound.length) : CHANNEL_BINDING.cell.none}</span>
+      {pendingCount > 0 ? <span className="jy-stations-ch-warn">{CHANNEL_BINDING.cell.pendingRotation(pendingCount)}</span> : null}
     </button>;
   };
   const balanceCell = (v: StationView) => {
@@ -945,6 +1190,9 @@ export default function StationsPage() {
             { type: "divider" as const },
           ]
         : []),
+      ...(!s.isOwn
+        ? [{ key: "toggleNoRenewal", label: s.noRenewal ? COPY.resumeRenewal : COPY.markNoRenewal, icon: <Icon name={s.noRenewal ? "restore" : "archive"} />, disabled: !!togglingRenewalIds[s.id] }]
+        : []),
       { key: "archive", label: `${COPY.archive}…`, icon: <Icon name="archive" /> },
       { key: "purge", label: `${DELETE.label}…`, danger: true, icon: <Icon name="trash" /> },
     ];
@@ -957,6 +1205,7 @@ export default function StationsPage() {
     else if (key === "refresh") onRefreshOne(s);
     else if (key === "trend") setTrendStation(s);
     else if (key === "edit") openEditor(s, moreTriggerRef.current);
+    else if (key === "toggleNoRenewal") void onToggleNoRenewal(s);
     else if (key === "archive") setArchiveTarget(s);
     else if (key === "purge") openPurge(s);
   };
@@ -982,11 +1231,12 @@ export default function StationsPage() {
   const todoAction = (v: StationView, mobile = false) => {
     const todo = todosOf(v)[0];
     if (!todo) return null;
-    const why = !mobile && !statusOf(v).titleInCell ? COPY.todoItem(todo.label, todoTitle(todo)) : null;
+    const label = todo.label === "去上游资源" ? COPY.viewChannels : todo.label;
+    const why = !mobile && !statusOf(v).titleInCell ? COPY.todoItem(label, todoTitle(todo)) : null;
     const whyId = why ? `${uid}-why-${v.s.id}` : undefined;
     const button = (
-      <Button type="text" size="small" aria-label={`${todo.label}（${stationDisplayName(v.s)}）`} aria-describedby={whyId} onClick={() => openTodo(todo.href)}>
-        {todo.label}
+      <Button type="text" size="small" aria-label={`${label}（${stationDisplayName(v.s)}）`} aria-describedby={whyId} onClick={() => openTodo(todo.href)}>
+        {label}
       </Button>
     );
     return why ? (
@@ -1127,6 +1377,7 @@ export default function StationsPage() {
             return (
               <li key={v.id}>
                 <span className="m-name">
+                  {pinButton(v)}
                   <button type="button" className="m-top link" title={name} aria-describedby={EDIT_HINT_ID} onClick={(e) => openEditor(v.s, e.currentTarget)}>{name}</button>
                   {issueBang(v, true)}
                 </span>
@@ -1193,6 +1444,59 @@ export default function StationsPage() {
         </div>
       ) : null}
       <StationRateBar {...rates} />
+      {loaded && summaryStats.activeUpstreams > 0 ? (
+        <section className="jy-stations-summary" aria-label={COPY.summaryAria}>
+          <button type="button" className={`jy-stations-kpi${filter === "all" && !kpiFilter ? " is-active" : ""}`} onClick={() => { setKpiFilter(""); setFilter("all"); }}>
+            <span>{COPY.summaryActive}</span>
+            <strong>{summaryStats.activeUpstreams}</strong>
+          </button>
+          <button type="button" className={`jy-stations-kpi${counts.attention > 0 ? " is-warn" : ""}${filter === "attention" && !kpiFilter ? " is-active" : ""}`} onClick={() => { setKpiFilter(""); setFilter("attention"); }}>
+            <span>{COPY.summaryAttention}</span>
+            <strong>{counts.attention}</strong>
+          </button>
+          <button type="button" className={`jy-stations-kpi${summaryStats.lowRunway > 0 ? " is-crit" : ""}${kpiFilter === "low" ? " is-active" : ""}`} onClick={() => { if (kpiFilter === "low") { setKpiFilter(""); } else { setFilter("attention"); setSort("days"); setKpiFilter("low"); } }}>
+            <span>{COPY.summaryLowRunway}</span>
+            <strong>{summaryStats.lowRunway}</strong>
+          </button>
+          {summaryStats.unreadable > 0 ? (
+            <button type="button" className={`jy-stations-kpi is-crit${kpiFilter === "unreadable" ? " is-active" : ""}`} onClick={() => { if (kpiFilter === "unreadable") { setKpiFilter(""); } else { setFilter("attention"); setKpiFilter("unreadable"); } }}>
+              <span>{COPY.summaryUnreadable}</span>
+              <strong>{summaryStats.unreadable}</strong>
+            </button>
+          ) : null}
+          {pinnedLiveCount > 0 ? (
+            <button type="button" className={`jy-stations-kpi${kpiFilter === "pinned" ? " is-active" : ""}`} onClick={() => { if (kpiFilter === "pinned") { setKpiFilter(""); } else { setFilter("all"); setKpiFilter("pinned"); } }}>
+              <span>{COPY.summaryPinned}</span>
+              <strong>{pinnedLiveCount}</strong>
+            </button>
+          ) : null}
+          {totalPendingRotations > 0 ? (
+            <button type="button" className={`jy-stations-kpi is-warn${kpiFilter === "rotation" ? " is-active" : ""}`} onClick={() => { if (kpiFilter === "rotation") { setKpiFilter(""); } else { setFilter("attention"); setKpiFilter("rotation"); } }}>
+              <span>{COPY.summaryPendingRotation}</span>
+              <strong>{totalPendingRotations}</strong>
+            </button>
+          ) : null}
+          {zombieUpstreams.length > 0 ? (
+            <button type="button" className={`jy-stations-kpi${kpiFilter === "zombie" ? " is-active" : ""}`} onClick={() => { if (kpiFilter === "zombie") { setKpiFilter(""); } else { setFilter("all"); setKpiFilter("zombie"); } }}>
+              <span>{COPY.summaryZombie}</span>
+              <strong>{zombieUpstreams.length}</strong>
+            </button>
+          ) : null}
+          {channelOptions.options?.ok && unboundEnabledCount > 0 ? (
+            <div className="jy-stations-kpi is-static">
+              <span>{COPY.summaryUnbound}</span>
+              <strong>{unboundEnabledCount}</strong>
+            </div>
+          ) : null}
+          {summaryStats.ratedCount > 0 ? (
+            <div className="jy-stations-kpi is-static" title={summaryStats.unratedCount > 0 ? COPY.summaryUnratedHint(summaryStats.unratedCount) : undefined}>
+              <span>{COPY.summaryRatedBalance}</span>
+              <strong>{formatMoney(summaryStats.ratedCny)}</strong>
+              {summaryStats.unratedCount > 0 ? <small>{COPY.summaryUnratedHint(summaryStats.unratedCount)}</small> : null}
+            </div>
+          ) : null}
+        </section>
+      ) : null}
       {accounts.top}
 
       <div>
@@ -1229,7 +1533,7 @@ export default function StationsPage() {
             <Seg<Filter>
               label={COPY.byStatus}
               value={filter}
-              onChange={setFilter}
+              onChange={(value) => { setKpiFilter(""); setFilter(value); }}
               options={FILTERS.map((value) => ({ value, label: COPY.filter[value], count: counts[value] }))}
             />
             <Select
@@ -1239,7 +1543,12 @@ export default function StationsPage() {
               onChange={(value: string) => setTypeFilter(value)}
               options={[{ value: "", label: COPY.allTypes }, ...types.map((t) => ({ value: t.value, label: t.label }))]}
             />
-            <label className="jy-stations-order"><span>{COPY.sortLabel}</span><Select aria-label={COPY.sortAria} value={sort} options={COPY.sortOptions} onChange={setSort} /></label>
+            <label className="jy-stations-order"><span>{COPY.sortLabel}</span><Select aria-label={COPY.sortAria} value={sort} options={COPY.sortOptions} onChange={onChangeSort} /></label>
+            {filter !== "archived" ? (
+              <Checkbox className="jy-stations-active-toggle" checked={activeOnly} onChange={(e) => onToggleActiveOnly(e.target.checked)}>
+                {COPY.activeOnly}
+              </Checkbox>
+            ) : null}
             <span className="spacer" />
             {/* 与顶栏共用：向正在监控的上游重新读取余额。 */}
             <Button icon={<Icon name="refresh" />} loading={refreshingAll} onClick={onRefreshAll}>{REFRESH}</Button>
@@ -1251,6 +1560,12 @@ export default function StationsPage() {
             ) : null}
             {addButton}
           </div>
+          {kpiFilter === "zombie" && zombieUpstreams.length > 0 ? (
+            <div className="jy-stations-batch-bar">
+              <span className="jy-caption">{COPY.zombieBarText(zombieUpstreams.length)}</span>
+              <Button size="small" onClick={() => setBatchArchiveOpen(true)}>{COPY.batchArchiveBtn}</Button>
+            </div>
+          ) : null}
 
           {body}
           </Panel>
@@ -1311,6 +1626,28 @@ export default function StationsPage() {
         >
           {COPY.toDelete}
         </Button>
+      </Modal>
+
+      <Modal
+        title={COPY.batchArchiveTitle(zombieUpstreams.length)}
+        open={batchArchiveOpen}
+        onCancel={() => setBatchArchiveOpen(false)}
+        onOk={() => void onBatchArchiveZombies(zombieUpstreams)}
+        okText={COPY.archive}
+        cancelText={COPY.cancel}
+        confirmLoading={batchArchiving}
+        width={480}
+      >
+        <div className="jy-banner jy-banner--info" style={{ marginBottom: 12 }}>
+          <Sym kind="info" />
+          <div className="jy-banner__body">
+            <b>{COPY.archiveWhat}</b>
+            <p className="jy-caption">{COPY.batchArchiveDesc}</p>
+          </div>
+        </div>
+        <ul className="jy-stations-batch-list">
+          {zombieUpstreams.map((v) => <li key={v.id}>{stationDisplayName(v.s)}</li>)}
+        </ul>
       </Modal>
 
       <Modal

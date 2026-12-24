@@ -37,6 +37,7 @@ export const COPY = Object.freeze({
   disabled: "已禁用",
   syncPartial: "部分数据未能同步，请查看消费和余额的更新时间。",
   consumptionWindow: "近 7 天消费和近 14 天趋势包含今天；消费对比截至昨天。",
+  defaultRateNote: "自营站点未设售价，当前金额暂按 1:1 折算。",
   consumptionReadAt: (time: string) => `消费读于 ${time}`,
   // 概览
   overview: Object.freeze({
@@ -104,7 +105,7 @@ export const COPY = Object.freeze({
     groupAll: "全部",
     groupPlaceholder: "分组",
     groupSelected: (n: number) => `${n} 个分组`,
-    search: "搜索用户",
+    search: "搜索用户、分组或 ID",
     noMatch: "没有找到这个用户。",
     noUsers: "还没有用户。",
     noOnly: "没有符合的用户。",
@@ -171,7 +172,7 @@ export const COPY = Object.freeze({
     tableTitle: "谁在少花钱",
     filterLabel: "状态筛选",
     onlyBig: (n: string) => `只看重点用户 ${n}`,
-    search: "搜索用户",
+    search: "搜索用户、分组或 ID",
     status: Object.freeze({ todayLow: "今天明显少了", down: "在下滑", churned: "已流失", returned: "回流" } as Record<string, string>),
     filterAll: "全部",
     cols: Object.freeze({ user: "用户", status: "状态", change: "以前日均 → 最近日均", loss: "一天少花多少", lastUsed: "最近使用", balance: "余额", model: "主要用的模型" }),
@@ -186,6 +187,7 @@ export const COPY = Object.freeze({
     noMatch: "没有找到这个用户。",
     noOnly: "没有符合的用户。",
     returnedNote: "回流的用户不在少花钱，这里列出来方便去看一眼。",
+    scopeNote: "本页按全部用户统计，状态按「今天明显少了 > 已流失 > 在下滑」单列归类，人数可能与「用户」页（默认近 30 天）不同。",
     notReady: "数据补满以后才判，补好了这里会列出来。",
     modelsBusy: "自营站点这会儿读得比较多，「主要用的模型」稍后再看。",
     modelsFailed: "读不到每位用户主要用的模型，其余照常。",
@@ -208,6 +210,7 @@ export const COPY = Object.freeze({
   // 抽屉
   drawer: Object.freeze({
     readBalance: "读取最新余额",
+    viewPricing: "查看专属定价",
     balanceReadAt: (time: string) => `余额读于 ${time}`,
     balanceFailed: "读不到最新余额",
     group: "分组",

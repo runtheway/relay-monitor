@@ -50,7 +50,8 @@ export async function localUsersPage(rt, ops, store, { now = Date.now() } = {}) 
   const own = ownStationOf(rt);
   if (!own) return { unset: true };
   const sourceProblem = userPageSourceCheck(rt, own);
-  const rate = rateSnapshotOf(own).cnyPerUsd;
+  const rateInfo = rateSnapshotOf(own);
+  const rate = rateInfo.cnyPerUsd, rateSource = rateInfo.source;
   const paused = rt.store.settings?.userOpsEnabled === false;
   const directory = await userDirectoryOf(rt, store, own.id);
   const selection = await currentUserSelection(rt, store, own.id, now, directory);
@@ -68,15 +69,15 @@ export async function localUsersPage(rt, ops, store, { now = Date.now() } = {}) 
     if (last.ownStationId !== own.id) return { starting: true };
   }
   if (last?.ownStationId === own.id && dayKeyInTz(now, last.tz) === last.today) {
-    return { ...last, rate, paused, syncErrors: rt._userOpsSyncErrors || [], balanceSyncedMs: last.balanceSyncedMs ?? last.syncedMs, refreshIntervalMs: (rt.store.settings?.refreshIntervalSec || 60) * 1000, fresh: last.fresh && now - last.syncedMs <= USER_BALANCE.FRESH_MS };
+    return { ...last, rate, rateSource, paused, syncErrors: rt._userOpsSyncErrors || [], balanceSyncedMs: last.balanceSyncedMs ?? last.syncedMs, refreshIntervalMs: (rt.store.settings?.refreshIntervalSec || 60) * 1000, fresh: last.fresh && now - last.syncedMs <= USER_BALANCE.FRESH_MS };
   }
   const hint = emptyHint(own, rate, now, selection);
-  if (!directory) return { ...hint, paused, refreshIntervalMs: (rt.store.settings?.refreshIntervalSec || 60) * 1000, directoryError: paused ? null : ops.getDirectoryError() };
+  if (!directory) return { ...hint, rateSource, paused, refreshIntervalMs: (rt.store.settings?.refreshIntervalSec || 60) * 1000, directoryError: paused ? null : ops.getDirectoryError() };
   const today = rt._userOpsToday?.stationId === own.id && rt._userOpsToday.day === dayKeyInTz(now, hint.tz) ? rt._userOpsToday : null;
   const usage = today ? withToday(new Map(), new Map(), today, hint.tz) : { daily: new Map(), recentHours: new Map() };
   return {
     ...buildUsersView({ now, tz: hint.tz, users: directory.users, ...usage, runways: new Map(), selection, backfill: hint.backfill, syncedMs: today?.at ?? null }),
-    basicOnly: true, paused, rate, ownStationId: own.id, todaySyncedMs: today?.at ?? null, balanceSyncedMs: directory.at, syncErrors: rt._userOpsSyncErrors || [], refreshIntervalMs: (rt.store.settings?.refreshIntervalSec || 60) * 1000,
+    basicOnly: true, paused, rate, rateSource, ownStationId: own.id, todaySyncedMs: today?.at ?? null, balanceSyncedMs: directory.at, syncErrors: rt._userOpsSyncErrors || [], refreshIntervalMs: (rt.store.settings?.refreshIntervalSec || 60) * 1000,
   };
 }
 
@@ -100,7 +101,8 @@ export async function usersPage(rt, ops, store, { now = Date.now() } = {}) {
   const own = ownStationOf(rt);
   if (!own) return { unset: true };
   const sourceProblem = userPageSourceCheck(rt, own);
-  const rate = rateSnapshotOf(own).cnyPerUsd;
+  const rateInfo = rateSnapshotOf(own);
+  const rate = rateInfo.cnyPerUsd, rateSource = rateInfo.source;
   const view = ops.getView();
   const directory = await userDirectoryOf(rt, store, own.id);
   const saved = await userSelectionOf(rt, store, own.id);
@@ -162,7 +164,7 @@ export async function usersPage(rt, ops, store, { now = Date.now() } = {}) {
   if (today) ({ daily, recentHours } = withToday(daily, recentHours, today, tz));
   // 历史统计、今日消费、余额各自保留真实同步时间。
   const selection = await currentUserSelection(rt, store, own.id, now, directory);
-  const payload = { quotaPerUnit: view.quotaPerUnit, ...buildUsersView({ now, tz, users: directory.users, daily, recentHours, runways: view.users, selection, backfill: view.backfill, pointsFirstMs: view.pointsFirstMs, prepaidAgo: view.prepaidAgo, syncedMs: today?.at ?? liveAt, fresh: view.fresh }), rate, ownStationId: own.id, level1Days: view.level1Days, statsSyncedMs: view.statsSyncedMs, todaySyncedMs: today?.at ?? view.statsSyncedMs, balanceSyncedMs: view.balanceAt ?? liveAt };
+  const payload = { quotaPerUnit: view.quotaPerUnit, ...buildUsersView({ now, tz, users: directory.users, daily, recentHours, runways: view.users, selection, backfill: view.backfill, pointsFirstMs: view.pointsFirstMs, prepaidAgo: view.prepaidAgo, syncedMs: today?.at ?? liveAt, fresh: view.fresh }), rate, rateSource, ownStationId: own.id, level1Days: view.level1Days, statsSyncedMs: view.statsSyncedMs, todaySyncedMs: today?.at ?? view.statsSyncedMs, balanceSyncedMs: view.balanceAt ?? liveAt };
   const problem = sourceProblem();
   if (problem) return problem;
   const latestDirectory = rt._userOpsDirectory;

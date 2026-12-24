@@ -183,3 +183,18 @@ test("暂停同步不发任何源站请求，更换账号不会复用旧账号�
   f.page.paused = false; await f.read(); f.own.accessToken = "another-account"; await f.read();
   assert.equal(f.calls.flow, 2);
 });
+
+test("已有新鲜今日消费时被动刷新复用今日数据、减少主站请求；刷新被限流跳过时回退复用近期今日数据", async () => {
+  const f = runtime();
+  await f.read();
+  assert.equal(f.calls.live, 1);
+  // 后台轮询刚更新了今日消费，TTL 到期后被动读取直接复用，不再重复调用 refreshLive
+  f.rt._userOpsToday = { stationId: "own", day: "2026-11-24", at: now + 65000, rows: [{ username: "alice", hourMs: startMs, quota: 500000, requests: 1 }] };
+  const reused = await f.read({}, { now: now + 70000 });
+  assert.equal(reused.error, null);
+  assert.equal(f.calls.live, 1);
+  // 手动刷新时若 refreshLive 因限流返回 skipped，仍可复用近期今日数据而不直接报 USER_DATA_BUSY
+  const skipped = await f.read({}, { now: now + 80000, refresh: true, ops: { async refreshLive() { return { skipped: "busy" }; } } });
+  assert.equal(skipped.error, null);
+  assert.equal(skipped.summary.amount, 1);
+});

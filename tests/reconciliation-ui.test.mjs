@@ -3116,7 +3116,7 @@ test("上游列表排序：余额和日均花费沿用换算系数，零余额�
   await page.waitForURL(/sort=days/);
   assert.equal(await head.locator('th[aria-sort="ascending"]').innerText(), "可用天数");
   await page.getByRole("combobox", { name: "上游排序", exact: true }).click();
-  await page.locator('.ant-select-item-option[title="需处理优先"]').click();
+  await page.locator('.ant-select-item-option[title="主力优先"]').click();
   await page.waitForURL((url) => !url.searchParams.has("sort"));
   assert.equal(await head.locator('th[aria-sort="ascending"],th[aria-sort="descending"]').count(), 0);
 });
@@ -4039,19 +4039,22 @@ test("用户运营·用户页签：默认近 30 天有消费、每页 50 个；�
   assert.ok(names.length > 0 && names.every((name) => Number(name.replace("u", "")) % 2 === 0), "只剩 default 组（编号是偶数）的人");
 });
 
-test("用户运营·默认按余额从低到高排序，表头分别切换余额和可用时间，顶部刷新保留手动排序", async (t) => {
+test("用户运营·默认按今日消费从高到低排序，表头分别切换余额和可用时间，顶部刷新保留手动排序", async (t) => {
   const { page, full, syncReads } = await openUsersPage(t);
   full.users.find((row) => row.id === 55).balanceUsd = -1;
   full.users.find((row) => row.id === 55).days = 0.1;
   full.users.find((row) => row.id === 1).balanceUsd = 1;
   const rows = page.locator("table.jy-data tbody tr");
   await page.getByRole("button", { name: "刷新当前页面数据", exact: true }).click();
-  await page.waitForFunction(() => document.querySelector("table.jy-data tbody tr")?.textContent.includes("u055"));
+  await page.waitForFunction(() => document.querySelector("table.jy-data tbody tr")?.textContent.includes("u001"));
   assert.equal(syncReads.length, 1, "顶部按钮执行主动同步 POST");
-  assert.match(await rows.first().innerText(), /u055/);
+  assert.match(await rows.first().innerText(), /u001/);
   const head = page.locator(".jy-users-table thead");
-  assert.equal(await head.locator('th[aria-sort="ascending"]').innerText(), USERS_COPY.users.currentBalance);
+  assert.equal(await head.locator('th[aria-sort="descending"]').innerText(), USERS_COPY.users.cols.today);
   assert.equal(await head.locator("button .jy-icon").count(), 6, "每个可排序表头都有箭头");
+  await head.getByRole("button", { name: USERS_COPY.users.currentBalance, exact: true }).click();
+  await page.waitForURL(/sort=balance&dir=asc/);
+  await rows.first().getByText("u055", { exact: true }).waitFor();
   await head.getByRole("button", { name: USERS_COPY.users.currentBalance, exact: true }).click();
   await page.waitForURL(/sort=balance&dir=desc/);
   await rows.first().getByText("u085", { exact: true }).waitFor();

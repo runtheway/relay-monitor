@@ -775,3 +775,24 @@ test('新增核算要求会补做精确核对，不能被普通目录缓存的�
  const verified=await identifyChannelsCached(rt,ownStation,{...options,requiredChannelIds:[1]});
  assert.equal(verified.channels[0].slots[0].state,'identified');assert.equal(requests,2);
 });
+
+test("显式指定目标上游时，即使渠道走代理域名且上游只返回打码 Key，也能纳入候选并识别", async (t) => {
+  const raw = { id: 1, baseUrl: "https://proxy-alias.other.test", keys: [{ i: 0, m: mask, f: fp }] };
+  t.mock.method(globalThis, "fetch", async () => Response.json({ v: 1, readAt: Date.now(), channels: [raw] }));
+  const upstream = { id: "up-proxy", type: "newapi", baseUrl: "https://billing.example.com" };
+  const rt = { store: { list: () => [ownStation, upstream] } };
+  const options = {
+    queryMetadata: async () => ({ tokens: [{ id: 19, name: "actual-key", maskedKey: mask }] }),
+    revealKeys: async () => ({}),
+  };
+  const withoutExplicit = await identifyChannels(rt, ownStation, { ...options, requiredChannelIds: [1] });
+  assert.notEqual(withoutExplicit.channels[0].slots[0].state, "identified");
+  const withExplicit = await identifyChannels(rt, ownStation, {
+    ...options,
+    requiredChannelIds: [1],
+    explicitUpstreamIds: { 1: "up-proxy" },
+  });
+  assert.equal(withExplicit.channels[0].slots[0].state, "identified");
+  assert.equal(withExplicit.channels[0].slots[0].matches[0].stationId, "up-proxy");
+  assert.equal(withExplicit.channels[0].slots[0].matches[0].tokenId, 19);
+});
