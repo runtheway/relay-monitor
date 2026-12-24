@@ -16,10 +16,12 @@ export const GET = withAuth(async (request, rt) => {
   const stations = rt.store.list({ includeArchived, includeUnmonitored });
   const activeOwn = stations.filter(isActiveOwnStation);
   const checked = stations.filter((s) => !s.isOwn && !s.archivedAt && s.monitorEnabled !== false && s.type !== "fixed").map((s) => s.balance?.ok ? Date.parse(s.balance.checkedAt) : NaN);
+  const validChecked = checked.filter(Number.isFinite);
   return json({
     stations: stations.map((s) => redact(rt, s)),
     ...(activeOwn.length > 1 ? { ownStationConflict: { code: "OWN_STATION_ALREADY_EXISTS", stationIds: activeOwn.map((s) => s.id) } } : {}),
-    asOf: checked.length && checked.every(Number.isFinite) ? Math.min(...checked) : null,
+    // 全部读成功时取最早读取时刻；个别站点读不到余额时取最近一次成功读取时刻，避免右上角「数据截至」整块消失
+    asOf: validChecked.length ? (validChecked.length === checked.length ? Math.min(...validChecked) : Math.max(...validChecked)) : null,
     settings: rt.store.settings,
     exchangeRate: rt.store.exchangeRates?.[0] ?? null,
     spot: rt.exchange?.spot,

@@ -852,16 +852,21 @@ export default function StationsPage() {
     return orderUpstreams(matched.map((v) => {
       const b = v.s.balance, ok = !!b?.ok;
       const rate = sortRateOf(v);
+      const burnCny = ok && rate != null && v.s.prediction?.burnPerDay != null ? Number(v.s.prediction.burnPerDay) * rate : 0;
+      const todayCny = ok && rate != null && v.s.todayUsed != null ? Number(v.s.todayUsed) * rate : 0;
+      // 仅授权失效、连接故障等运行类高危待办进最高危组；对账/渠道绑定类待办（review_source 等）不压过 3 天内断流主力
+      const hasOperationalRed = todosOf(v).some((a: any) => a.level === "crit" && ["update_authorization", "check_connection", "fix_agent_url", "fix_agent_token", "recheck_consume_log"].includes(String(a.kind || "")));
       return {
         id: v.id, name: String(v.s.name ?? ""),
         pinned: !v.s.isOwn && pinnedSet.has(v.id),
         demoted: isDemotedUpstream(v),
         bottom: !!v.s.isOwn || !!v.s.noRenewal,
-        red: todosOf(v).some((a: any) => a.level === "crit") || (pendingRotationByUpstream.get(v.id) || 0) > 0,
+        red: hasOperationalRed,
         empty: ok && !v.fixed && Number(b.remaining) <= 0, unreadable: !v.fixed && (!!v.issue || (!!b && !ok)),
         remaining: ok ? Number(b.remaining) : null, burnPerDay: v.s.prediction?.burnPerDay,
         cny: ok && rate != null ? Number(b.remaining) * rate : null,
-        todayCny: ok && rate != null && v.s.todayUsed != null ? Number(v.s.todayUsed) * rate : 0,
+        todayCny,
+        burnCny,
         endAt: v.fixed && v.fx?.active && v.fx.nextEnd != null ? v.fx.nextEnd : null,
       };
     }), Date.now()).map((item) => byId.get(item.id)!);

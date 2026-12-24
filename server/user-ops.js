@@ -34,8 +34,9 @@ export const USER_OPS = Object.freeze({
   USAGE_KEEP_MS: 95 * DAY_MS, // 90 天，再留 5 天余量
   BALANCE_KEEP_MS: 14 * DAY_MS, // 7 天窗口 + 余量
   EVAL_LOOKBACK_MS: 8 * DAY_MS,
-  // 最近 180 秒这个站点已经发了这么多请求（共 360 个额度）就整轮不读：比整站日志读取的份额更保守，别的读取（运营总览、对账）优先
+  // 最近 180 秒这个站点已经发了这么多请求（共 360 个额度）就整轮不读：后台轮询保持 60% 保守份额；用户主动点刷新放宽到 85%（仍保留断路保护和 54 个余量）
   BUDGET_MAX_USED: Math.floor(OWN_RATE_LIMIT * 0.6),
+  MANUAL_BUDGET_MAX_USED: Math.floor(OWN_RATE_LIMIT * 0.85),
   PRUNE_EVERY_MS: 6 * HOUR_MS,
 });
 
@@ -105,10 +106,11 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     };
   }
 
-  const budgetOk = (own, needed = 1) => {
+  const budgetOk = (own, needed = 1, { manual = false } = {}) => {
     const at = now();
     const request = ownRequestState(String(own.baseUrl || "").replace(/\/+$/, ""), at);
-    return !request.broken && request.used + needed <= USER_OPS.BUDGET_MAX_USED;
+    const maxUsed = manual ? USER_OPS.MANUAL_BUDGET_MAX_USED : USER_OPS.BUDGET_MAX_USED;
+    return !request.broken && request.used + needed <= maxUsed;
   };
   const directoryBudget = (own) => {
     const saved = rt._userOpsDirectory;
@@ -116,11 +118,11 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     return Math.max(1, Math.ceil((saved?.stationId === own.id ? saved.users.length : 0) / 100)) + 3;
   };
 
-  function readDirectory(own, store, at, since) {
+  function readDirectory(own, store, at, since, { manual = false } = {}) {
     if (state.directory) return state.directory;
     const promise = (async () => {
       const list = await getOwnUsers(rt, own, { since, beforePage: (pages) => {
-        if (!budgetOk(own, pages + 1)) throw Object.assign(new Error("busy"), { code: "USER_DATA_BUSY" });
+        if (!budgetOk(own, pages + 1, { manual })) throw Object.assign(new Error("busy"), { code: "USER_DATA_BUSY" });
       } });
       // 管理员只存目录身份，用于区分已选用户升为管理员和账号消失。
       const users = list.map((user) => user.role < 10 ? user : { id: user.id, username: user.username, role: user.role, status: user.status });
@@ -367,17 +369,17 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
   }
 
   // 手动刷新只同步当前余额和今天的用量，不等待正在进行的历史回补。
-  async function refreshLive(own) {
+  async function refreshLive(own, { manual = false } = {}) {
     if (rt.store?.settings?.userOpsEnabled === false) return { skipped: "off" };
     const rawOps = opsStore();
     if (!own || !rawOps) return { skipped: "no-own" };
-    if (!state.directory && !budgetOk(own, directoryBudget(own))) return { skipped: "budget" };
+    if (!state.directory && !budgetOk(own, directoryBudget(own), { manual })) return { skipped: "budget" };
     const at = now(), check = stationGuard(own);
     const ops = guardedStore(rawOps, check);
     const out = { snapshots: 0, usageRows: 0, errors: [], liveOnly: true };
     state.lastBalanceAt = at;
     try {
-      await readDirectory(own, ops, at, at);
+      await readDirectory(own, ops, at, at, { manual });
       await queueUserOpsWrite(rt, () => ops.saveProgress(own.id, { balanceSyncedMs: at }, at));
     } catch (error) {
       if (error?.code === STALE) return { skipped: "changed" };
@@ -385,7 +387,7 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     }
     const tz = businessTimeZone(), day = dayKeyInTz(at, tz), start = dayStartInTz(day, tz);
     try {
-      if (!budgetOk(own)) throw Object.assign(new Error("busy"), { code: "BUSY" });
+      if (!budgetOk(own, 1, { manual })) throw Object.assign(new Error("busy"), { code: "BUSY" });
       const rows = await queryOwnData(own, start, at, "user", { includeQuotaUnits: true });
       const hours = usageRows(rows);
       out.usageRows = await writeUsage(ops, own.id, hours, at);
@@ -489,10 +491,10 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
   }
 
   const api = {
-    refreshLive() {
+    refreshLive(options = {}) {
       const own = selectStation();
       if (state.liveInflight) return state.liveInflight;
-      const promise = refreshLive(own).finally(() => { if (state.liveInflight === promise) state.liveInflight = null; });
+      const promise = refreshLive(own, options).finally(() => { if (state.liveInflight === promise) state.liveInflight = null; });
       return state.liveInflight = promise;
     },
     // 同一时间只跑一轮；调用方不用等（轮询里不阻塞）

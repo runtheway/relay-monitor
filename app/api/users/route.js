@@ -23,7 +23,7 @@ export const POST = withAuth(async (request, rt) => {
   let page = await localUsersPage(rt, ops, store);
   if (page.unset) return json({ error: OWN_STATION_UNSET, code: "OWN_STATION_UNSET" }, 400);
   if (page.paused) return json({ code: "USER_DATA_DISABLED" }, 403);
-  const result = await ops.refreshLive();
+  const result = await ops.refreshLive({ manual: true });
   if (result.skipped) return json({ code: result.skipped === "off" ? "USER_DATA_DISABLED" : "USER_DATA_BUSY" }, result.skipped === "off" ? 403 : 503);
   page = await localUsersPage(rt, ops, store);
   if (page.starting) return json({ code: "USER_DATA_UNAVAILABLE" }, 502);
